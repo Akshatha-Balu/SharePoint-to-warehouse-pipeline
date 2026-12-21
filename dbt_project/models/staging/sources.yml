@@ -1,0 +1,13 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: raw
+    description: "Validated raw spreadsheet tables loaded as VARCHAR to preserve exact source fidelity."
+    tables:
+      - name: customers
+        description: "Raw regional customer master records from SharePoint/local Excel drops."
+      - name: products
+        description: "Raw product catalog records from SharePoint/local Excel drops."
+      - name: sales_transactions
+        description: "Raw monthly sales transaction rows from SharePoint/local Excel drops."

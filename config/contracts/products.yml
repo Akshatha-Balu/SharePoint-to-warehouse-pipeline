@@ -1,0 +1,67 @@
+dataset: products
+description: Product catalog master data sourced from SharePoint Excel drops.
+file_pattern: "*product*.xlsx"
+target_raw_table: raw.products
+expected_sheet: Products
+header_anchor_columns:
+  - product_id
+  - product_name
+primary_key:
+  - product_id
+max_null_rate_overall: 0.20
+columns:
+  - name: product_id
+    type: string
+    required: true
+    nullable: false
+    unique: true
+    max_null_rate: 0.05
+    aliases: [sku, prod_id, item_id]
+    pattern: "^PROD-\\d{3,}$"
+  - name: product_name
+    type: string
+    required: true
+    nullable: false
+    max_null_rate: 0.05
+    aliases: [item_name, name, description]
+  - name: category
+    type: string
+    required: true
+    nullable: false
+    max_null_rate: 0.05
+    aliases: [product_category, dept]
+    accepted_values: [Beverages, Snacks, Household, Personal Care, Dairy]
+  - name: subcategory
+    type: string
+    required: false
+    nullable: true
+    max_null_rate: 0.15
+    aliases: [sub_category]
+  - name: unit_cost
+    type: float
+    required: true
+    nullable: false
+    min_value: 0.01
+    max_value: 50000.0
+    max_null_rate: 0.05
+    aliases: [cost, cogs]
+  - name: list_price
+    type: float
+    required: true
+    nullable: false
+    min_value: 0.01
+    max_value: 100000.0
+    max_null_rate: 0.05
+    aliases: [price, unit_price, msrp]
+  - name: supplier
+    type: string
+    required: false
+    nullable: true
+    max_null_rate: 0.15
+    aliases: [vendor, manufacturer]
+  - name: is_discontinued
+    type: boolean
+    required: false
+    nullable: true
+    max_null_rate: 0.20
+    aliases: [discontinued, obsolete]

@@ -1,0 +1,37 @@
+version: 2
+
+models:
+  - name: stg_customers
+    description: "Cleaned, standardized, deduplicated, and rule-flagged customer records."
+    columns:
+      - name: _source_file
+        tests:
+          - not_null
+      - name: is_valid_row
+        tests:
+          - not_null
+          - accepted_values:
+              values: [true, false]
+
+  - name: stg_products
+    description: "Cleaned, standardized, deduplicated, and rule-flagged product catalog records."
+    columns:
+      - name: _source_file
+        tests:
+          - not_null
+      - name: is_valid_row
+        tests:
+          - not_null
+
+  - name: stg_sales
+    description: "Cleaned, enriched, and QA-flagged sales transactions with referential integrity flags."
+    columns:
+      - name: _source_file
+        tests:
+          - not_null
+      - name: customer_exists
+        tests:
+          - not_null
+      - name: product_exists
+        tests:
+          - not_null

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sharepoint-to-warehouse-pipeline"
+version = "1.0.0"
+description = "End-to-end SharePoint-to-Warehouse data engineering pipeline with schema contracts, quarantine, dbt Kimball modeling, automated QA reconciliation, Airflow orchestration, and Streamlit monitoring."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v --tb=short"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]

@@ -1,0 +1,25 @@
+# Core data engineering & warehouse
+pandas>=2.2.0,<3.0.0
+openpyxl>=3.1.2
+duckdb>=1.1.0,<1.4.0
+pyyaml>=6.0.1
+pydantic>=2.7.0
+python-dotenv>=1.0.1
+rich>=13.7.0
+
+# Microsoft Graph API (SharePoint connector)
+msal>=1.28.0
+requests>=2.31.0
+
+# dbt transformation & testing
+dbt-core>=1.8.0,<1.10.0
+dbt-duckdb>=1.8.0,<1.10.0
+
+# Monitoring dashboard
+streamlit>=1.38.0
+plotly>=5.22.0
+
+# Testing & linting
+pytest>=8.2.0
+pytest-cov>=5.0.0
+ruff>=0.6.0

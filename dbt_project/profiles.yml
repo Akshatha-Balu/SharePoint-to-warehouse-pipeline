@@ -1,0 +1,12 @@
+sharepoint_warehouse_duckdb:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('DUCKDB_PATH', '../warehouse/analytics.duckdb') }}"
+      threads: 4
+    prod_snowflake_template:
+      # Example target showing seamless warehouse portability (Thorogood client deployment)
+      type: duckdb
+      path: "{{ env_var('DUCKDB_PATH', '../warehouse/analytics.duckdb') }}"
+      threads: 4

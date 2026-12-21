@@ -1,0 +1,65 @@
+dataset: customers
+description: Regional customer master data sourced from SharePoint Excel drops.
+file_pattern: "*customer*.xlsx"
+target_raw_table: raw.customers
+expected_sheet: Customers
+header_anchor_columns:
+  - customer_id
+  - customer_name
+primary_key:
+  - customer_id
+max_null_rate_overall: 0.20
+columns:
+  - name: customer_id
+    type: string
+    required: true
+    nullable: false
+    unique: true
+    max_null_rate: 0.05
+    aliases: [cust_id, client_id, id]
+    pattern: "^CUST-\\d{4,}$"
+  - name: customer_name
+    type: string
+    required: true
+    nullable: false
+    max_null_rate: 0.05
+    aliases: [full_name, name, account_name]
+  - name: email
+    type: string
+    required: true
+    nullable: true
+    max_null_rate: 0.15
+    aliases: [email_address, contact_email]
+    pattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+  - name: segment
+    type: string
+    required: true
+    nullable: false
+    max_null_rate: 0.10
+    aliases: [customer_segment, tier]
+    accepted_values: [Enterprise, SMB, Consumer, Wholesale]
+  - name: region
+    type: string
+    required: true
+    nullable: false
+    max_null_rate: 0.05
+    aliases: [sales_region, territory]
+    accepted_values: [North, South, East, West]
+  - name: country
+    type: string
+    required: true
+    nullable: false
+    max_null_rate: 0.05
+    aliases: [nation]
+  - name: signup_date
+    type: date
+    required: true
+    nullable: false
+    max_null_rate: 0.10
+    aliases: [created_date, onboarding_date, join_date]
+  - name: is_active
+    type: boolean
+    required: false
+    nullable: true
+    max_null_rate: 0.20
+    aliases: [active, active_flag]

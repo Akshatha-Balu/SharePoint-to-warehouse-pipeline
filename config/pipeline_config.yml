@@ -1,0 +1,22 @@
+pipeline:
+  name: sharepoint_to_warehouse
+  version: "1.0.0"
+  source_mode: local # "local" or "sharepoint"
+  incoming_dir: data/incoming
+  quarantine_dir: data/quarantine
+  alerts_dir: data/alerts
+  reports_dir: reports
+  warehouse_path: warehouse/analytics.duckdb
+  contracts_dir: config/contracts
+  dbt_project_dir: dbt_project
+  error_manifest_path: data/injected_errors_manifest.json
+
+reconciliation:
+  revenue_tolerance: 0.01
+  max_file_null_rate: 0.25
+  require_zero_unexplained_rows: true
+
+alerting:
+  write_jsonl: true
+  webhook_url_env: ALERT_WEBHOOK_URL
+  min_severity: WARNING

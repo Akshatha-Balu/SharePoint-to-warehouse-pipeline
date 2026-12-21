@@ -1,0 +1,142 @@
+{
+  "generated_on": "2026-12-21",
+  "total_files": 7,
+  "valid_structure_files": 4,
+  "contract_breaking_files": 3,
+  "total_injected_errors": 19,
+  "errors": [
+    {
+      "error_id": "ERR-001",
+      "error_type": "duplicate_primary_key",
+      "target_file": "customers_master_2025.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Duplicate customer_id CUST-1005 injected into customers master."
+    },
+    {
+      "error_id": "ERR-002",
+      "error_type": "invalid_email_pattern",
+      "target_file": "customers_master_2025.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Malformed email 'not-an-email-address' for CUST-1010."
+    },
+    {
+      "error_id": "ERR-003",
+      "error_type": "invalid_enum_value",
+      "target_file": "customers_master_2025.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Unrecognized segment 'VIP_LEGACY' for CUST-1015."
+    },
+    {
+      "error_id": "ERR-004",
+      "error_type": "null_non_nullable",
+      "target_file": "customers_master_2025.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Missing customer_name (non-nullable) for CUST-1021."
+    },
+    {
+      "error_id": "ERR-005",
+      "error_type": "duplicate_primary_key",
+      "target_file": "products_catalog_2025.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Duplicate product_id PROD-103 injected into products catalog."
+    },
+    {
+      "error_id": "ERR-006",
+      "error_type": "negative_numeric_bound",
+      "target_file": "products_catalog_2025.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Negative unit_cost (-5.25) for PROD-108."
+    },
+    {
+      "error_id": "ERR-007",
+      "error_type": "invalid_enum_value",
+      "target_file": "products_catalog_2025.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Unrecognized category 'Electronics' for PROD-112."
+    },
+    {
+      "error_id": "ERR-008",
+      "error_type": "duplicate_primary_key",
+      "target_file": "sales_2025_01_january.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Duplicate transaction_id TXN-202501-0006 injected into sales_2025_01_january.xlsx."
+    },
+    {
+      "error_id": "ERR-009",
+      "error_type": "negative_quantity",
+      "target_file": "sales_2025_01_january.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Negative quantity (-3) for TXN-202501-0013 in sales_2025_01_january.xlsx."
+    },
+    {
+      "error_id": "ERR-010",
+      "error_type": "orphan_foreign_key_customer",
+      "target_file": "sales_2025_01_january.xlsx",
+      "expected_layer": "dbt_staging_and_reconciliation",
+      "description": "Unknown customer_id CUST-9999 on TXN-202501-0021 in sales_2025_01_january.xlsx."
+    },
+    {
+      "error_id": "ERR-011",
+      "error_type": "null_primary_key",
+      "target_file": "sales_2025_01_january.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Null transaction_id injected at row 31 in sales_2025_01_january.xlsx."
+    },
+    {
+      "error_id": "ERR-012",
+      "error_type": "orphan_foreign_key_product",
+      "target_file": "sales_2025_02_february.xlsx",
+      "expected_layer": "dbt_staging_and_reconciliation",
+      "description": "Unknown product_id PROD-999 on TXN-202502-0009 in sales_2025_02_february.xlsx."
+    },
+    {
+      "error_id": "ERR-013",
+      "error_type": "out_of_range_discount",
+      "target_file": "sales_2025_02_february.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Discount 95% exceeds max 60% contract bound on TXN-202502-0017."
+    },
+    {
+      "error_id": "ERR-014",
+      "error_type": "invalid_data_type",
+      "target_file": "sales_2025_02_february.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Non-numeric unit_price 'TBD' on TXN-202502-0025."
+    },
+    {
+      "error_id": "ERR-015",
+      "error_type": "future_transaction_date",
+      "target_file": "sales_2025_02_february.xlsx",
+      "expected_layer": "dbt_staging_and_tests",
+      "description": "Future transaction_date 2027-02-04 on TXN-202502-0036."
+    },
+    {
+      "error_id": "ERR-016",
+      "error_type": "duplicate_primary_key",
+      "target_file": "sales_2025_02_february.xlsx",
+      "expected_layer": "file_check_and_dbt_staging",
+      "description": "Duplicate transaction_id TXN-202502-0041 injected into sales_2025_02_february.xlsx."
+    },
+    {
+      "error_id": "ERR-017",
+      "error_type": "missing_required_column",
+      "target_file": "sales_2025_03_missing_col.xlsx",
+      "expected_layer": "file_quarantine",
+      "description": "Missing required column 'unit_price' triggers full-file quarantine."
+    },
+    {
+      "error_id": "ERR-018",
+      "error_type": "missing_expected_sheet",
+      "target_file": "sales_2025_04_wrong_sheet.xlsx",
+      "expected_layer": "file_quarantine",
+      "description": "Expected sheet 'Sales' renamed to 'Sheet1_Old'; triggers full-file quarantine."
+    },
+    {
+      "error_id": "ERR-019",
+      "error_type": "excessive_null_rate",
+      "target_file": "customers_2025_corrupt_nulls.xlsx",
+      "expected_layer": "file_quarantine",
+      "description": "60% null customer_id and 100% null email breaches schema contract threshold."
+    }
+  ]
+}

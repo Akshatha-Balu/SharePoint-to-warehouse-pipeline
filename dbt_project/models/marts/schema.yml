@@ -1,0 +1,107 @@
+version: 2
+
+models:
+  - name: dim_customers
+    description: "Conformed customer dimension (Kimball star schema) containing validated, unique customers."
+    columns:
+      - name: customer_id
+        tests:
+          - unique
+          - not_null
+      - name: customer_name
+        tests:
+          - not_null
+      - name: segment
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['Enterprise', 'SMB', 'Consumer', 'Wholesale']
+      - name: region
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['North', 'South', 'East', 'West']
+
+  - name: dim_products
+    description: "Conformed product dimension containing validated, unique SKUs."
+    columns:
+      - name: product_id
+        tests:
+          - unique
+          - not_null
+      - name: product_name
+        tests:
+          - not_null
+      - name: category
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['Beverages', 'Snacks', 'Household', 'Personal Care', 'Dairy']
+
+  - name: dim_date
+    description: "Standard calendar date dimension for analytical slicing."
+    columns:
+      - name: date_key
+        tests:
+          - unique
+          - not_null
+      - name: date_day
+        tests:
+          - unique
+          - not_null
+
+  - name: fct_sales
+    description: "Clean, reconciled sales fact table guaranteed to satisfy PK, FK, and business-rule checks."
+    columns:
+      - name: transaction_id
+        tests:
+          - unique
+          - not_null
+      - name: transaction_date
+        tests:
+          - not_null
+      - name: customer_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_customers')
+              field: customer_id
+      - name: product_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_products')
+              field: product_id
+      - name: channel
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['Online', 'Retail', 'Wholesale']
+      - name: payment_status
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['Paid', 'Pending', 'Refunded']
+      - name: net_amount
+        tests:
+          - not_null
+
+  - name: fct_sales_quarantine
+    description: "Dead-letter audit table retaining rejected sales rows with exact failure reasons for reconciliation."
+    columns:
+      - name: dq_failure_reasons
+        tests:
+          - not_null
+      - name: _source_file
+        tests:
+          - not_null
+
+  - name: mart_daily_sales_summary
+    description: "Pre-aggregated daily revenue, units, and gross profit mart for BI dashboards."
+    columns:
+      - name: transaction_date
+        tests:
+          - not_null
+      - name: total_net_revenue
+        tests:
+          - not_null

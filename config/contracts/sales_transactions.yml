@@ -1,0 +1,83 @@
+dataset: sales_transactions
+description: Monthly retail & wholesale sales transaction Excel workbooks.
+file_pattern: "*sales*.xlsx"
+target_raw_table: raw.sales_transactions
+expected_sheet: Sales
+header_anchor_columns:
+  - transaction_id
+  - customer_id
+  - product_id
+primary_key:
+  - transaction_id
+max_null_rate_overall: 0.20
+columns:
+  - name: transaction_id
+    type: string
+    required: true
+    nullable: false
+    unique: true
+    max_null_rate: 0.05
+    aliases: [txn_id, order_id, invoice_line_id]
+  - name: transaction_date
+    type: date
+    required: true
+    nullable: false
+    max_null_rate: 0.05
+    aliases: [sale_date, order_date, txn_date]
+  - name: customer_id
+    type: string
+    required: true
+    nullable: false
+    max_null_rate: 0.05
+    aliases: [cust_id, client_id]
+  - name: product_id
+    type: string
+    required: true
+    nullable: false
+    max_null_rate: 0.05
+    aliases: [sku, prod_id]
+  - name: store_region
+    type: string
+    required: true
+    nullable: false
+    max_null_rate: 0.10
+    aliases: [region, territory]
+    accepted_values: [North, South, East, West]
+  - name: quantity
+    type: integer
+    required: true
+    nullable: false
+    min_value: 1
+    max_value: 10000
+    max_null_rate: 0.05
+    aliases: [qty, units, units_sold]
+  - name: unit_price
+    type: float
+    required: true
+    nullable: false
+    min_value: 0.01
+    max_value: 50000.0
+    max_null_rate: 0.05
+    aliases: [price, selling_price]
+  - name: discount_pct
+    type: float
+    required: false
+    nullable: true
+    min_value: 0.0
+    max_value: 0.60
+    max_null_rate: 0.20
+    aliases: [discount, disc_pct]
+  - name: channel
+    type: string
+    required: true
+    nullable: false
+    max_null_rate: 0.10
+    aliases: [sales_channel]
+    accepted_values: [Online, Retail, Wholesale]
+  - name: payment_status
+    type: string
+    required: true
+    nullable: false
+    max_null_rate: 0.10
+    aliases: [status, pay_status]
+    accepted_values: [Paid, Pending, Refunded]
