@@ -236,7 +236,7 @@ def ingest_validate_load(
             stats["files_skipped_metadata"] += 1
             status_label = (
                 "SKIPPED_KNOWN_QUARANTINED"
-                if stored_meta and stored_meta.get("status") == "QUARANTINED"
+                if stored_meta and stored_meta.get("status") in {"QUARANTINED", "SKIPPED_KNOWN_QUARANTINED"}
                 else "SKIPPED_UNCHANGED"
             )
             logger.info(
@@ -274,7 +274,7 @@ def ingest_validate_load(
             stats["files_skipped_hash"] += 1
             status_label = (
                 "SKIPPED_KNOWN_QUARANTINED"
-                if stored_meta.get("status") == "QUARANTINED"
+                if stored_meta.get("status") in {"QUARANTINED", "SKIPPED_KNOWN_QUARANTINED"}
                 else "SKIPPED_UNCHANGED"
             )
             logger.info(

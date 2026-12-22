@@ -177,7 +177,16 @@ class DuckDBWarehouse:
                 """
             )
 
-    def get_last_file_metadata(self, filename: str, statuses: tuple[str, ...] = ("LOADED", "QUARANTINED")) -> dict[str, Any] | None:
+    def get_last_file_metadata(
+        self,
+        filename: str,
+        statuses: tuple[str, ...] = (
+            "LOADED",
+            "QUARANTINED",
+            "SKIPPED_UNCHANGED",
+            "SKIPPED_KNOWN_QUARANTINED",
+        ),
+    ) -> dict[str, Any] | None:
         """Return latest stored metadata (item_id, etag, ctag, modified_at, size_bytes, file_hash, status)."""
         placeholders = ", ".join("?" for _ in statuses)
         with self.connect() as con:
