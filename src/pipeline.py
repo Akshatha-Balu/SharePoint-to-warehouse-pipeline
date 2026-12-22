@@ -107,8 +107,23 @@ def ingest_validate_load(
     force_reload: bool = False,
 ) -> dict[str, int]:
     """Discover metadata, skip unchanged before download, fetch & SHA-256 confirm, validate, load."""
-    connector = build_connector(settings)
-    files = connector.list_files()
+    collect_start = datetime.now(timezone.utc)
+    try:
+        connector = build_connector(settings)
+        files = connector.list_files()
+    except Exception as exc:
+        collect_end = datetime.now(timezone.utc)
+        warehouse.log_pipeline_step(
+            run_id,
+            1,
+            "File collection",
+            "FAILED",
+            (collect_end - collect_start).total_seconds(),
+            collect_start,
+            collect_end,
+            error_message=str(exc),
+        )
+        raise
 
     # Ensure raw tables always exist so dbt models never fail on empty runs
     for contract in contracts:
@@ -165,8 +180,26 @@ def ingest_validate_load(
                 }
             )
 
+    collect_end = datetime.now(timezone.utc)
+    warehouse.log_pipeline_step(
+        run_id,
+        1,
+        "File collection",
+        "SUCCESS",
+        (collect_end - collect_start).total_seconds(),
+        collect_start,
+        collect_end,
+        details=f"Discovered {len(files)} file(s); deleted/renamed={stats['files_deleted_or_renamed']}.",
+    )
+
     quarantine_root = settings.resolve(settings.quarantine_dir)
     incoming_dir = settings.resolve(settings.incoming_dir)
+    val_seconds = 0.0
+    load_seconds = 0.0
+    val_start_overall = datetime.now(timezone.utc)
+    load_start_overall = val_start_overall
+    load_error: str | None = None
+    val_errors: list[str] = []
 
     for meta in files:
         contract = match_contract(meta.filename, contracts)
@@ -268,10 +301,13 @@ def ingest_validate_load(
             continue
 
         stats["files_confirmed_changed"] += 1
+        t_val_s = datetime.now(timezone.utc)
         parse_result = parse_messy_excel(local_path, contract)
         report = validate_parsed_file(meta.filename, parse_result, contract)
+        val_seconds += (datetime.now(timezone.utc) - t_val_s).total_seconds()
 
         if not report.passed:
+            val_errors.append(f"{meta.filename}: {report.quarantine_reason}")
             quarantined_path = quarantine_file(local_path, quarantine_root, run_id, report)
             stats["files_quarantined"] += 1
             notifier.emit(
@@ -324,7 +360,24 @@ def ingest_validate_load(
                 details={"warnings": [i.to_dict() for i in report.issues if i.severity == "WARNING"]},
             )
 
-        rows_loaded = warehouse.load_raw_dataframe(parse_result.df, contract, meta, run_id)
+        t_load_s = datetime.now(timezone.utc)
+        try:
+            rows_loaded = warehouse.load_raw_dataframe(parse_result.df, contract, meta, run_id)
+        except Exception as exc:
+            load_error = f"{meta.filename}: {exc}"
+            load_seconds += (datetime.now(timezone.utc) - t_load_s).total_seconds()
+            warehouse.log_pipeline_step(
+                run_id,
+                3,
+                "Loading",
+                "FAILED",
+                load_seconds,
+                load_start_overall,
+                datetime.now(timezone.utc),
+                error_message=load_error,
+            )
+            raise
+        load_seconds += (datetime.now(timezone.utc) - t_load_s).total_seconds()
         stats["files_loaded"] += 1
         stats["total_raw_rows_loaded"] += rows_loaded
 
@@ -362,6 +415,39 @@ def ingest_validate_load(
             parse_result.footer_rows_skipped,
             report.warning_count,
         )
+
+    now_end = datetime.now(timezone.utc)
+    val_status = (
+        "WARNING"
+        if val_errors
+        else ("SKIPPED" if stats["files_confirmed_changed"] == 0 else "SUCCESS")
+    )
+    warehouse.log_pipeline_step(
+        run_id,
+        2,
+        "Validation",
+        val_status,
+        val_seconds,
+        val_start_overall,
+        now_end,
+        error_message="; ".join(val_errors) if val_errors else None,
+        details=(
+            f"Checked={stats['files_confirmed_changed']}, quarantined={stats['files_quarantined']}, "
+            f"skipped_metadata={stats['files_skipped_metadata']}, skipped_hash={stats['files_skipped_hash']}."
+        ),
+    )
+    load_status = "SKIPPED" if stats["files_loaded"] == 0 else "SUCCESS"
+    warehouse.log_pipeline_step(
+        run_id,
+        3,
+        "Loading",
+        load_status,
+        load_seconds,
+        load_start_overall,
+        now_end,
+        error_message=load_error,
+        details=f"Loaded {stats['files_loaded']} file(s), {stats['total_raw_rows_loaded']} row(s) into raw.*.",
+    )
 
     logger.info(
         "Change detection summary: discovered=%d, skipped_metadata=%d, downloaded=%d, "
@@ -408,15 +494,42 @@ def run_pipeline(force_reload: bool = False, skip_dbt: bool = False) -> dict[str
     dbt_test_details: list[dict[str, Any]] = []
 
     dbt_dir = settings.resolve(settings.dbt_project_dir)
+    t_dbt_start = datetime.now(timezone.utc)
     if not skip_dbt:
         run_proc = run_dbt_command(["run"], dbt_dir, warehouse_path)
         if run_proc.returncode != 0:
+            t_dbt_end = datetime.now(timezone.utc)
+            err_msg = f"dbt run failed with exit code {run_proc.returncode}: {(run_proc.stderr or run_proc.stdout)[-500:]}"
+            warehouse.log_pipeline_step(
+                run_id,
+                4,
+                "Transformation",
+                "FAILED",
+                (t_dbt_end - t_dbt_start).total_seconds(),
+                t_dbt_start,
+                t_dbt_end,
+                error_message=err_msg,
+            )
             logger.error("dbt run failed:\n%s\n%s", run_proc.stdout, run_proc.stderr)
             raise RuntimeError(f"dbt run failed with exit code {run_proc.returncode}")
         logger.info("dbt run completed successfully.")
 
         test_proc = run_dbt_command(["test"], dbt_dir, warehouse_path)
         dbt_tests_passed, dbt_tests_failed, dbt_test_details = _parse_dbt_results(dbt_dir)
+        t_dbt_end = datetime.now(timezone.utc)
+        dbt_status = "SUCCESS" if test_proc.returncode == 0 else "WARNING"
+        dbt_err = f"{dbt_tests_failed} dbt test(s) failed." if dbt_tests_failed > 0 else None
+        warehouse.log_pipeline_step(
+            run_id,
+            4,
+            "Transformation",
+            dbt_status,
+            (t_dbt_end - t_dbt_start).total_seconds(),
+            t_dbt_start,
+            t_dbt_end,
+            error_message=dbt_err,
+            details=f"dbt run succeeded; dbt test {dbt_tests_passed} passed / {dbt_tests_failed} failed.",
+        )
         if test_proc.returncode != 0:
             notifier.emit(
                 run_id=run_id,
@@ -425,15 +538,56 @@ def run_pipeline(force_reload: bool = False, skip_dbt: bool = False) -> dict[str
                 message=f"dbt test reported {dbt_tests_failed} failing test(s).",
             )
         logger.info("dbt test completed: %d passed, %d failed.", dbt_tests_passed, dbt_tests_failed)
+    else:
+        t_dbt_end = datetime.now(timezone.utc)
+        warehouse.log_pipeline_step(
+            run_id,
+            4,
+            "Transformation",
+            "SKIPPED",
+            0.0,
+            t_dbt_start,
+            t_dbt_end,
+            details="Skipped via --skip-dbt flag.",
+        )
 
-    qa_report = run_qa_and_reconciliation(
-        warehouse=warehouse,
-        settings=settings,
-        run_id=run_id,
-        dbt_tests_passed=dbt_tests_passed,
-        dbt_tests_failed=dbt_tests_failed,
-        dbt_test_details=dbt_test_details,
-    )
+    t_recon_start = datetime.now(timezone.utc)
+    try:
+        qa_report = run_qa_and_reconciliation(
+            warehouse=warehouse,
+            settings=settings,
+            run_id=run_id,
+            dbt_tests_passed=dbt_tests_passed,
+            dbt_tests_failed=dbt_tests_failed,
+            dbt_test_details=dbt_test_details,
+        )
+        t_recon_end = datetime.now(timezone.utc)
+        recon_status = "SUCCESS" if qa_report["reconciliation_passed"] else "FAILED"
+        failed_checks = [r["check_name"] for r in qa_report["reconciliations"] if not r["passed"]]
+        warehouse.log_pipeline_step(
+            run_id,
+            5,
+            "Reconciliation",
+            recon_status,
+            (t_recon_end - t_recon_start).total_seconds(),
+            t_recon_start,
+            t_recon_end,
+            error_message=f"Failed checks: {', '.join(failed_checks)}" if failed_checks else None,
+            details=f"{len(qa_report['reconciliations'])} check(s) executed; DQ={qa_report['overall_dq_score']:.2f}%.",
+        )
+    except Exception as exc:
+        t_recon_end = datetime.now(timezone.utc)
+        warehouse.log_pipeline_step(
+            run_id,
+            5,
+            "Reconciliation",
+            "FAILED",
+            (t_recon_end - t_recon_start).total_seconds(),
+            t_recon_start,
+            t_recon_end,
+            error_message=str(exc),
+        )
+        raise
 
     finished_at = datetime.now(timezone.utc)
     duration = round((finished_at - started_at).total_seconds(), 2)

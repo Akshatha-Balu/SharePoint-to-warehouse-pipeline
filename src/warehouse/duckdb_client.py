@@ -159,6 +159,24 @@ class DuckDBWarehouse:
                 """
             )
 
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS qa.pipeline_steps (
+                    run_id VARCHAR,
+                    step_order INTEGER,
+                    step_name VARCHAR,
+                    status VARCHAR,
+                    duration_seconds DOUBLE,
+                    retries INTEGER,
+                    error_message VARCHAR,
+                    details VARCHAR,
+                    started_at TIMESTAMP,
+                    finished_at TIMESTAMP,
+                    PRIMARY KEY (run_id, step_order)
+                )
+                """
+            )
+
     def get_last_file_metadata(self, filename: str, statuses: tuple[str, ...] = ("LOADED", "QUARANTINED")) -> dict[str, Any] | None:
         """Return latest stored metadata (item_id, etag, ctag, modified_at, size_bytes, file_hash, status)."""
         placeholders = ", ".join("?" for _ in statuses)
@@ -388,5 +406,39 @@ class DuckDBWarehouse:
                     summary["reconciliation_passed"],
                     summary["injected_errors_total"],
                     summary["injected_errors_caught"],
+                ],
+            )
+
+    def log_pipeline_step(
+        self,
+        run_id: str,
+        step_order: int,
+        step_name: str,
+        status: str,
+        duration_seconds: float,
+        started_at: datetime,
+        finished_at: datetime,
+        retries: int = 0,
+        error_message: str | None = None,
+        details: str | None = None,
+    ) -> None:
+        with self.connect() as con:
+            con.execute(
+                """
+                INSERT OR REPLACE INTO qa.pipeline_steps VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                [
+                    run_id,
+                    step_order,
+                    step_name,
+                    status,
+                    round(float(duration_seconds), 3),
+                    int(retries),
+                    error_message,
+                    details,
+                    started_at,
+                    finished_at,
                 ],
             )
