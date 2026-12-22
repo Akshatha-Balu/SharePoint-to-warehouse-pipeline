@@ -196,6 +196,36 @@ class DuckDBWarehouse:
         meta = self.get_last_file_metadata(filename, statuses=("QUARANTINED",))
         return meta["file_hash"] if meta else None
 
+    def get_known_active_files(self) -> list[dict[str, Any]]:
+        """Return latest record per filename whose last state was LOADED or QUARANTINED."""
+        with self.connect() as con:
+            rows = con.execute(
+                """
+                SELECT filename, dataset, source_uri, item_id, etag, ctag, file_hash,
+                       size_bytes, modified_at, status
+                FROM _meta.file_ingestion_log
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY filename ORDER BY processed_at DESC) = 1
+                """
+            ).fetchall()
+        active: list[dict[str, Any]] = []
+        for r in rows:
+            if r[9] in ("LOADED", "QUARANTINED"):
+                active.append(
+                    {
+                        "filename": r[0],
+                        "dataset": r[1],
+                        "source_uri": r[2],
+                        "item_id": r[3],
+                        "etag": r[4],
+                        "ctag": r[5],
+                        "file_hash": r[6],
+                        "size_bytes": r[7],
+                        "modified_at": r[8],
+                        "status": r[9],
+                    }
+                )
+        return active
+
     def load_raw_dataframe(
         self,
         df: pd.DataFrame,

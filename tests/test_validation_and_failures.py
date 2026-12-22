@@ -376,7 +376,7 @@ def test_sharepoint_http_error_codes_handled_without_data_loss(tmp_path: Path, m
 
     monkeypatch.setattr("src.ingestion.sharepoint_client.time.sleep", lambda _s: None)
     conn = _make_sp_connector(tmp_path)
-    monkeypatch.setattr(conn, "_get_token", lambda: "fake-token")
+    monkeypatch.setattr(conn, "_get_token", lambda force_refresh=False: "fake-token")
     monkeypatch.setattr(
         "src.ingestion.sharepoint_client.requests.request",
         lambda *a, **kw: _mock_response(status_code, headers={"Retry-After": "0"}),
@@ -394,7 +394,7 @@ def test_sharepoint_http_error_codes_handled_without_data_loss(tmp_path: Path, m
 def test_sharepoint_timeout_retries_and_raises(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("src.ingestion.sharepoint_client.time.sleep", lambda _s: None)
     conn = _make_sp_connector(tmp_path)
-    monkeypatch.setattr(conn, "_get_token", lambda: "fake-token")
+    monkeypatch.setattr(conn, "_get_token", lambda force_refresh=False: "fake-token")
 
     calls = {"count": 0}
 

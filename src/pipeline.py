@@ -124,8 +124,46 @@ def ingest_validate_load(
         "files_skipped_hash": 0,
         "files_quarantined": 0,
         "files_unmatched": 0,
+        "files_deleted_or_renamed": 0,
         "total_raw_rows_loaded": 0,
     }
+
+    # Detect deleted or renamed source files without crashing or deleting warehouse history
+    discovered_names = {m.filename for m in files}
+    discovered_by_item_id = {m.item_id: m.filename for m in files if m.item_id}
+    for known in warehouse.get_known_active_files():
+        if known["filename"] not in discovered_names:
+            stats["files_deleted_or_renamed"] += 1
+            new_name = discovered_by_item_id.get(known["item_id"]) if known.get("item_id") else None
+            status = "RENAMED_SOURCE" if (new_name and new_name != known["filename"]) else "DELETED_SOURCE"
+            msg = (
+                f"Previously tracked file '{known['filename']}' (item_id={known.get('item_id')}) "
+                + (f"appears renamed to '{new_name}'." if status == "RENAMED_SOURCE" else "is no longer present at source.")
+            )
+            notifier.emit(
+                run_id=run_id,
+                severity="WARNING",
+                category=status,
+                source_file=known["filename"],
+                message=msg,
+                details={"item_id": known.get("item_id"), "new_filename": new_name},
+            )
+            warehouse.log_file_ingestion(
+                {
+                    "filename": known["filename"],
+                    "dataset": known["dataset"],
+                    "source_uri": known["source_uri"],
+                    "item_id": known.get("item_id"),
+                    "etag": known.get("etag"),
+                    "ctag": known.get("ctag"),
+                    "file_hash": known.get("file_hash"),
+                    "size_bytes": known.get("size_bytes"),
+                    "modified_at": known.get("modified_at"),
+                    "status": status,
+                    "run_id": run_id,
+                    "quarantine_reason": msg,
+                }
+            )
 
     quarantine_root = settings.resolve(settings.quarantine_dir)
     incoming_dir = settings.resolve(settings.incoming_dir)
