@@ -1,58 +1,63 @@
-# SharePoint-to-Warehouse Data Engineering Pipeline
-> End-to-end, contract-driven data engineering pipeline that ingests messy SharePoint Excel workbooks, validates schemas with automated quarantine & alerts, models a Kimball star schema in **dbt**, orchestrates runs via **Apache Airflow**, reconciles source-to-mart totals automatically, and monitors health through a **Streamlit** dashboard.
----
-## Why
-1. **Messy SharePoint Spreadsheets:** Critical business data lives in manually edited `.xlsx` files with merged title banners, shifted header rows, renamed columns, currency strings, mixed date formats, and trailing `"TOTAL"` rows — behind Microsoft Graph API authentication.
-2. **Unverifiable Warehouse Models:** Teams increasingly generate SQL/dbt models quickly (including with AI) without automated reconciliation proving that rows or revenue weren't silently dropped, duplicated, or corrupted.
----
-> *"Built an end-to-end SharePoint-to-warehouse data pipeline (Python, Microsoft Graph API, DuckDB, dbt, Airflow, Streamlit) that ingests messy Excel files with YAML schema contracts, automated quarantine, Kimball modeling, and source-to-mart reconciliation—catching **19 of 19 injected errors across 7 files** with **44 passing dbt tests** and zero unexplained row or revenue variance."*
+# SharePoint-to-Warehouse Data Pipeline
+
+> End-to-end data engineering pipeline that turns messy SharePoint Excel files into trusted, reconciled analytics — with automated validation, quarantine, Kimball modeling, and a client-friendly monitoring dashboard.
+
+[![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
+[![dbt](https://img.shields.io/badge/dbt-DuckDB-orange.svg)](https://www.getdbt.com/)
+[![Airflow](https://img.shields.io/badge/Apache-Airflow-red.svg)](https://airflow.apache.org/)
+[![Streamlit](https://img.shields.io/badge/Streamlit-Dashboard-FF4B4B.svg)](https://streamlit.io/)
+[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 ---
 
-## Project Structure
-```text
-sharepoint-to-warehouse-pipeline/
-├── config/
-│   ├── pipeline_config.yml          # Global pipeline, tolerance & alerting config
-│   └── contracts/                   # YAML schema contracts per spreadsheet
-│       ├── customers.yml
-│       ├── products.yml
-│       └── sales_transactions.yml
-├── src/
-│   ├── config.py                    # Pydantic settings & contract loader
-│   ├── pipeline.py                  # End-to-end CLI & Airflow-callable runner
-│   ├── ingestion/
-│   │   ├── base.py                  # BaseSourceConnector abstraction
-│   │   ├── local_client.py          # Zero-credential local folder adapter
-│   │   ├── sharepoint_client.py     # Microsoft Graph API + MSAL client
-│   │   └── excel_parser.py          # Defensive messy Excel parser
-│   ├── validation/
-│   │   └── validator.py             # Schema contract validator & quarantine router
-│   ├── warehouse/
-│   │   └── duckdb_client.py         # DuckDB schema init & atomic per-file loader
-│   ├── qa/
-│   │   └── reconciler.py            # Reconciliation checks, DQ scores & report writer
-│   └── alerts/
-│       └── notifier.py              # JSONL alert log + optional Slack/Teams webhook
-├── dbt_project/
-│   ├── models/staging/              # stg_customers, stg_products, stg_sales
-│   ├── models/marts/                # Kimball dims, facts, quarantine & daily summary
-│   ├── macros/                      # Custom schema naming macro
-│   └── tests/                       # Singular reconciliation & business-rule tests
-├── dags/
-│   └── sharepoint_to_warehouse_dag.py
-├── dashboard/
-│   └── app.py                       # Streamlit monitoring & DQ dashboard
-├── scripts/
-│   └── generate_sample_data.py      # Synthetic messy Excel + 19 injected errors
-├── tests/
-│   └── test_pipeline.py             # pytest unit & integration suite
-├── docs/
-│   ├── ARCHITECTURE.md              # Detailed design, Snowflake path & scaling guide
-│   └── INTERVIEW_GUIDE.md           # 2-min Thorogood script & JPMC controls framing
-├── .github/workflows/ci.yml
-├── Dockerfile
-├── docker-compose.yml
-├── requirements.txt
-└── .env.example
-```
+## Why This Project Exists
+
+Many organizations still keep critical business data (sales, customers, products) in Excel files stored on SharePoint. These files are often messy:
+
+- Merged title banners and shifted header rows
+- Renamed or missing columns
+- Mixed date formats and currency strings
+- Trailing “TOTAL” rows
+- Silent schema drift
+
+At the same time, teams increasingly generate warehouse models quickly (sometimes with AI) without strong proof that rows or revenue were not dropped, duplicated, or corrupted.
+
+This pipeline solves both problems.
+
 ---
+
+## What It Does
+
+1. **Ingests** Excel files from SharePoint (Microsoft Graph API) or a local folder
+2. **Validates** every file against YAML schema contracts
+3. **Quarantines** broken files with clear rejection reports + alerts
+4. **Loads** clean data into DuckDB with full lineage
+5. **Transforms** data into a Kimball star schema using dbt
+6. **Reconciles** source → mart (row counts + revenue) automatically
+7. **Monitors** everything through a Streamlit dashboard designed for both engineers and business users
+
+**Results from the demo dataset:**
+- Caught **19 of 19** deliberately injected errors across 7 files
+- **44** dbt tests passing
+- Zero unexplained row or revenue variance
+
+---
+
+## Architecture Overview
+
+```text
+SharePoint / Local Folder
+        ↓
+  Change Detection (SHA-256)
+        ↓
+  Messy Excel Parser
+        ↓
+  YAML Schema Contracts ──→ Quarantine + Alerts
+        ↓
+  DuckDB (raw → staging → marts)
+        ↓
+  dbt Kimball Models + Tests
+        ↓
+  Reconciliation + DQ Scoring
+        ↓
+  Streamlit Dashboard + Airflow Orchestration
