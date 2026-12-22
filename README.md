@@ -93,7 +93,7 @@ Results from our verified end-to-end execution (`scripts/generate_sample_data.py
 | **Raw → Mart + Quarantine Reconciliation** | **`PASS` (`51/51` customers, `41/41` products, `302/302` sales)** |
 | **Revenue Parity (Staging → Fact + Quarantine)** | **`PASS` (`$100,580.62` = `$100,580.62`, diff `$0.00`)** |
 | **Summary Mart Parity (`fct_sales` → Daily Mart)** | **`PASS` (`$88,891.60` = `$88,891.60`, diff `$0.00`)** |
-| **Unit & Integration Tests (`pytest`)** | **`27 passed`** (parser, quarantine, metadata-first change detection, currency, dates, PK/FK, schema drift, DB rollback, SharePoint auth/401/403/429/5xx/timeouts, token refresh, download retries, truncation, deleted/renamed files) |
+| **Unit & Integration Tests (`pytest`)** | **`30 passed`** (parser, quarantine, metadata-first change detection, currency, dates, PK/FK, schema drift, DB rollback, SharePoint auth/401/403/429/5xx/timeouts, token refresh, download retries, truncation, deleted/renamed files, business-view presentation helpers) |
 | **Linter (`ruff`)** | **`All checks passed`** |
 
 > **Idempotency verified:** Re-running `python -m src.pipeline` compares stored `eTag`/`cTag`/`lastModifiedDateTime`/`size` **before** downloading; files with changed metadata are downloaded once and confirmed via SHA-256, resulting in **zero duplicate rows**.
@@ -103,14 +103,25 @@ Results from our verified end-to-end execution (`scripts/generate_sample_data.py
 - **Metadata-first SharePoint change detection:** `list_files()` fetches Graph metadata only (`item_id`, `eTag`, `cTag`, `lastModifiedDateTime`, `size`) and skips unchanged files before downloading. SHA-256 confirms genuine content changes post-download.
 - **Hardened SharePoint connector:** MSAL token-expiry tracking with single refresh-and-retry on `401`, separate download retry/backoff honoring `Retry-After` on `429`, request/download timeouts, truncated-download size checks via `.part` temp files, `filename` + `item_id` in every failure log, and deleted/renamed source file tracking (`DELETED_SOURCE`, `RENAMED_SOURCE`).
 - **Real pipeline step execution logs (`qa.pipeline_steps`):** Persists actual status, duration, retries, and errors for `File collection`, `Validation`, `Loading`, `Transformation`, and `Reconciliation`.
-- **Six-page Enterprise Data Quality Monitor (`dashboard/app.py`):**
-  1. **Overview** — business KPIs, last successful run, real step execution flow, latest-vs-previous run comparison.
-  2. **File Management** — received files table, file-level drill-down, before-and-after dataset row counts (ingestion rejection vs dbt quarantine), CSV downloads.
+- **Six-page Sales Data Health Center (`dashboard/app.py`)** with a **Business View (default) / Technical View** toggle:
+  1. **Overview** — green/yellow/red health banner, plain-language KPIs, *"What changed since last time?"*, trust score trend, Leadership Summary CSV export, real step execution flow, latest-vs-previous run comparison.
+  2. **Files Needing Review / File Management** — plain-language statuses & next actions, file-level drill-down (technical metadata inside expandable section), before-and-after dataset row counts, CSV downloads.
   3. **Data Quality** — Completeness, Uniqueness, Validity, and Referential Integrity with exact formulas and transparency note.
-  4. **Reconciliation** — `Matched` / `Within tolerance` / `Mismatch` / `Needs investigation` statuses + downloadable report.
-  5. **Business Insights** — revenue by category, region, and channel, daily trend, orders, and top-performing products.
-  6. **Pipeline & Error Logs** — run history, step timings/errors, downloadable alerts/logs, and **Technical Testing: Error Injection Audit** subtab.
-- **Expanded test suite:** **27 passing tests** across `test_pipeline.py`, `test_change_detection.py`, `test_validation_and_failures.py`, and `test_sharepoint_reliability.py`.
+  4. **Data Trust Checks / Reconciliation** — business impact of held-back sales revenue, `Matched` / `Within tolerance` / `Mismatch` / `Needs investigation` statuses + downloadable report.
+  5. **Business Insights** — interactive filters (date range, region, category, channel), revenue & profit KPIs, category/region/channel charts, daily trend, and top-performing products.
+  6. **Activity & Error Logs / Pipeline & Error Logs** — run history, step timings/errors, downloadable alerts/logs, and **Technical Testing: Error Injection Audit** subtab (visible in Technical View).
+- **Client-friendly onboarding & pitch guide:** [docs/CLIENT_OVERVIEW.md](docs/CLIENT_OVERVIEW.md) includes a jargon-free overview and a 1-page *"How to add a new spreadsheet source"* guide.
+- **Expanded test suite:** **30 passing tests** across `test_pipeline.py`, `test_change_detection.py`, `test_validation_and_failures.py`, `test_sharepoint_reliability.py`, and `test_presentation.py`.
+
+## Run the Demo in 5 Minutes
+
+```bash
+python scripts/generate_sample_data.py
+python -m src.pipeline
+streamlit run dashboard/app.py
+```
+
+Open `http://localhost:8501` — starts in **Business View** for non-technical stakeholders; toggle **Technical View** in the sidebar for raw codes, metadata, and QA benchmarks.
 
 ### Resume Bullet (Verified Metrics)
 
