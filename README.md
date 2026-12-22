@@ -32,7 +32,8 @@ flowchart LR
     end
 
     subgraph Ingest["Ingestion & Validation (Python)"]
-        HASH["SHA-256 Change Detection"]
+        META_CHK["Metadata Check<br/>(eTag · cTag · Modified · Size)"]
+        HASH["SHA-256 Confirmation<br/>(Download Changed Files Only)"]
         PARSE["Messy Excel Parser<br/>(Unmerge · Header Detect · Strip Totals)"]
         CONTRACT["YAML Schema Contracts<br/>(Types · Null Rates · Bounds · Aliases)"]
         QUAR["Quarantine Folder<br/>(JSON Rejection Report + Alerts)"]
@@ -51,10 +52,12 @@ flowchart LR
         ST["Streamlit DQ Dashboard"]
     end
 
-    SP --> HASH
-    LOC --> HASH
-    HASH -->|New / Modified| PARSE
-    HASH -.->|Unchanged| SKIP["Skip (Idempotent)"]
+    SP --> META_CHK
+    LOC --> META_CHK
+    META_CHK -.->|Unchanged Metadata| SKIP["Skip Before Download"]
+    META_CHK -->|New / Possibly Changed| HASH
+    HASH -.->|Same SHA-256| SKIP2["Skip Reload (Idempotent)"]
+    HASH -->|Confirmed Changed| PARSE
     PARSE --> CONTRACT
     CONTRACT -->|Schema Breach| QUAR
     CONTRACT -->|Valid Structure| RAW
@@ -90,10 +93,24 @@ Results from our verified end-to-end execution (`scripts/generate_sample_data.py
 | **Raw → Mart + Quarantine Reconciliation** | **`PASS` (`51/51` customers, `41/41` products, `302/302` sales)** |
 | **Revenue Parity (Staging → Fact + Quarantine)** | **`PASS` (`$100,580.62` = `$100,580.62`, diff `$0.00`)** |
 | **Summary Mart Parity (`fct_sales` → Daily Mart)** | **`PASS` (`$88,891.60` = `$88,891.60`, diff `$0.00`)** |
-| **Unit & Integration Tests (`pytest`)** | **`4 passed`** |
+| **Unit & Integration Tests (`pytest`)** | **`27 passed`** (parser, quarantine, metadata-first change detection, currency, dates, PK/FK, schema drift, DB rollback, SharePoint auth/401/403/429/5xx/timeouts, token refresh, download retries, truncation, deleted/renamed files) |
 | **Linter (`ruff`)** | **`All checks passed`** |
 
-> **Idempotency verified:** Re-running `python -m src.pipeline` without modifying files detects matching SHA-256 content hashes and skips unchanged/already-quarantined files with **zero duplicate rows**.
+> **Idempotency verified:** Re-running `python -m src.pipeline` compares stored `eTag`/`cTag`/`lastModifiedDateTime`/`size` **before** downloading; files with changed metadata are downloaded once and confirmed via SHA-256, resulting in **zero duplicate rows**.
+
+## What's New (`improvements` Branch)
+
+- **Metadata-first SharePoint change detection:** `list_files()` fetches Graph metadata only (`item_id`, `eTag`, `cTag`, `lastModifiedDateTime`, `size`) and skips unchanged files before downloading. SHA-256 confirms genuine content changes post-download.
+- **Hardened SharePoint connector:** MSAL token-expiry tracking with single refresh-and-retry on `401`, separate download retry/backoff honoring `Retry-After` on `429`, request/download timeouts, truncated-download size checks via `.part` temp files, `filename` + `item_id` in every failure log, and deleted/renamed source file tracking (`DELETED_SOURCE`, `RENAMED_SOURCE`).
+- **Real pipeline step execution logs (`qa.pipeline_steps`):** Persists actual status, duration, retries, and errors for `File collection`, `Validation`, `Loading`, `Transformation`, and `Reconciliation`.
+- **Six-page Enterprise Data Quality Monitor (`dashboard/app.py`):**
+  1. **Overview** — business KPIs, last successful run, real step execution flow, latest-vs-previous run comparison.
+  2. **File Management** — received files table, file-level drill-down, before-and-after dataset row counts (ingestion rejection vs dbt quarantine), CSV downloads.
+  3. **Data Quality** — Completeness, Uniqueness, Validity, and Referential Integrity with exact formulas and transparency note.
+  4. **Reconciliation** — `Matched` / `Within tolerance` / `Mismatch` / `Needs investigation` statuses + downloadable report.
+  5. **Business Insights** — revenue by category, region, and channel, daily trend, orders, and top-performing products.
+  6. **Pipeline & Error Logs** — run history, step timings/errors, downloadable alerts/logs, and **Technical Testing: Error Injection Audit** subtab.
+- **Expanded test suite:** **27 passing tests** across `test_pipeline.py`, `test_change_detection.py`, `test_validation_and_failures.py`, and `test_sharepoint_reliability.py`.
 
 ### Resume Bullet (Verified Metrics)
 
