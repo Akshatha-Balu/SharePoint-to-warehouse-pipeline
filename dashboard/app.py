@@ -1,11 +1,11 @@
-"""Sales Data Health Center — 6-Page Business & Technical Streamlit Monitor.
+"""Sales Data Health Center — 6-Page Business & Technical Streamlit Monitor (Optimized).
 
-Supports a sidebar toggle between:
-- Business View (default): plain-language abstraction, green/yellow/red health banner,
-  actionable file review guidance, business impact of held-back revenue, filtered sales
-  charts, and downloadable leadership summaries. Technical details live inside expanders.
-- Technical View: full validation codes, metadata fields, reconciliation breakdowns,
-  step execution timings/retries, alerts stream, and Error Injection Audit benchmark.
+Performance architecture:
+- Single shared read-only DuckDB connection via `@st.cache_resource` (thread-safe via Lock + cursor).
+- All table-existence checks batched into a single `information_schema.tables` query and cached.
+- Pipeline runs, file snapshots, validation checks, QA tables, alerts, and marts cached (TTL 15–30s).
+- Overview KPIs and File Management before/after counts executed as single batched SQL queries.
+- Zero extra queries when switching the file drill-down dropdown.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,16 @@ from src.presentation import (  # noqa: E402
 
 DEFAULT_DB = ROOT_DIR / "warehouse" / "analytics.duckdb"
 DB_PATH = Path(os.getenv("DUCKDB_PATH", str(DEFAULT_DB)))
+DB_PATH_STR = str(DB_PATH.resolve())
 ALERTS_FILE = ROOT_DIR / "data" / "alerts" / "alerts.jsonl"
+
+WATCHED_SCHEMAS = ("_meta", "raw", "staging", "marts", "qa")
+CACHE_TTL_SHORT = 15
+CACHE_TTL_MEDIUM = 20
+CACHE_TTL_LONG = 30
+
+CONNECT_ERROR_MSG = "Unable to connect to the warehouse. Please contact the technical team."
+QUERY_ERROR_MSG = "Unable to load this section right now. Please contact the technical team."
 
 st.set_page_config(
     page_title="Sales Data Health Center",
@@ -44,52 +54,364 @@ st.set_page_config(
     layout="wide",
 )
 
+
 # ---------------------------------------------------------------------------
-# Safe database helpers (table checks + friendly errors, zero raw tracebacks)
+# Single shared DuckDB connection + thread-safe query runner
 # ---------------------------------------------------------------------------
 
 
-def _connect() -> duckdb.DuckDBPyConnection | None:
-    if not DB_PATH.exists():
-        return None
+@st.cache_resource
+def get_warehouse_connection(db_path: str) -> tuple[duckdb.DuckDBPyConnection, threading.Lock]:
+    """Create and share a single read-only DuckDB connection across reruns."""
+    con = duckdb.connect(db_path, read_only=True)
+    return con, threading.Lock()
+
+
+def _get_connection_safe(db_path: str) -> tuple[duckdb.DuckDBPyConnection | None, threading.Lock | None]:
+    """Return the shared connection safely without raising raw tracebacks to users."""
+    if not Path(db_path).exists():
+        return None, None
     try:
-        return duckdb.connect(str(DB_PATH), read_only=True)
+        return get_warehouse_connection(db_path)
     except Exception:
-        return None
+        return None, None
 
 
-@st.cache_data(ttl=15)
-def table_exists(schema: str, table: str) -> bool:
-    con = _connect()
-    if con is None:
-        return False
+def _run_query(
+    db_path: str,
+    sql: str,
+    params: tuple[Any, ...] = (),
+) -> tuple[pd.DataFrame, str | None]:
+    """Execute a parameterized query on a cursor from the single shared connection."""
+    con, lock = _get_connection_safe(db_path)
+    if con is None or lock is None:
+        return pd.DataFrame(), CONNECT_ERROR_MSG
     try:
-        row = con.execute(
-            """
-            SELECT COUNT(*)
-            FROM information_schema.tables
-            WHERE table_schema = ? AND table_name = ?
-            """,
-            [schema, table],
-        ).fetchone()
-        return bool(row and row[0] > 0)
+        with lock:
+            cursor = con.cursor()
+            try:
+                return cursor.execute(sql, list(params)).df(), None
+            finally:
+                cursor.close()
     except Exception:
-        return False
-    finally:
-        con.close()
+        return pd.DataFrame(), QUERY_ERROR_MSG
 
 
-@st.cache_data(ttl=15)
-def safe_query(sql: str, params: tuple[Any, ...] = ()) -> tuple[pd.DataFrame, str | None]:
-    con = _connect()
-    if con is None:
-        return pd.DataFrame(), "Unable to connect to the warehouse. Please contact the technical team."
+def _refresh_all() -> None:
+    """Close shared connection (so new writes are visible) and clear cached data."""
     try:
-        return con.execute(sql, list(params)).df(), None
+        con, lock = get_warehouse_connection(DB_PATH_STR)
+        with lock:
+            con.close()
     except Exception:
-        return pd.DataFrame(), "Unable to load this section right now. Please contact the technical team."
-    finally:
-        con.close()
+        pass
+    get_warehouse_connection.clear()
+    st.cache_data.clear()
+
+
+# ---------------------------------------------------------------------------
+# Cached metadata & data loaders (batched to minimize round-trips)
+# ---------------------------------------------------------------------------
+
+
+@st.cache_data(ttl=CACHE_TTL_LONG, show_spinner=False)
+def get_existing_tables(db_path: str) -> frozenset[tuple[str, str]]:
+    """Fetch existence status for all watched tables in ONE metadata query."""
+    placeholders = ", ".join("?" for _ in WATCHED_SCHEMAS)
+    df, err = _run_query(
+        db_path,
+        f"""
+        SELECT table_schema, table_name
+        FROM information_schema.tables
+        WHERE table_schema IN ({placeholders})
+        """,
+        WATCHED_SCHEMAS,
+    )
+    if err or df.empty:
+        return frozenset()
+    return frozenset(zip(df["table_schema"].astype(str), df["table_name"].astype(str)))
+
+
+@st.cache_data(ttl=CACHE_TTL_MEDIUM, show_spinner=False)
+def get_pipeline_runs(db_path: str) -> tuple[pd.DataFrame, str | None]:
+    return _run_query(db_path, "SELECT * FROM qa.pipeline_runs ORDER BY started_at DESC")
+
+
+@st.cache_data(ttl=CACHE_TTL_MEDIUM, show_spinner=False)
+def get_latest_files_snapshot(db_path: str) -> tuple[pd.DataFrame, str | None]:
+    """Single latest-per-file snapshot shared by Overview and File Management."""
+    return _run_query(
+        db_path,
+        """
+        SELECT filename, dataset, source_uri, item_id, etag, size_bytes, status,
+               header_row_index, excel_rows_seen, blank_rows_skipped,
+               footer_rows_skipped, raw_rows_loaded, merged_ranges_unmerged,
+               error_count, warning_count, quarantine_reason, quarantined_path, processed_at
+        FROM _meta.file_ingestion_log
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY filename ORDER BY processed_at DESC) = 1
+        ORDER BY filename
+        """,
+    )
+
+
+@st.cache_data(ttl=CACHE_TTL_LONG, show_spinner=False)
+def get_ingest_history_snapshot(db_path: str) -> tuple[pd.DataFrame, str | None]:
+    """Latest LOADED or QUARANTINED record per file (reused for drill-down & before/after)."""
+    return _run_query(
+        db_path,
+        """
+        SELECT filename, dataset, status, excel_rows_seen, blank_rows_skipped,
+               footer_rows_skipped, raw_rows_loaded, error_count, warning_count,
+               quarantine_reason, processed_at
+        FROM _meta.file_ingestion_log
+        WHERE status IN ('LOADED', 'QUARANTINED')
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY filename ORDER BY processed_at DESC) = 1
+        """,
+    )
+
+
+@st.cache_data(ttl=CACHE_TTL_MEDIUM, show_spinner=False)
+def get_latest_file_checks(db_path: str) -> tuple[pd.DataFrame, str | None]:
+    return _run_query(
+        db_path,
+        """
+        SELECT filename, dataset, passed, row_count, overall_null_rate,
+               duplicate_pk_rows, error_count, warning_count, quarantine_reason,
+               issues_json, checked_at
+        FROM qa.file_checks
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY filename ORDER BY checked_at DESC) = 1
+        """,
+    )
+
+
+@st.cache_data(ttl=CACHE_TTL_MEDIUM, show_spinner=False)
+def get_overview_counts(
+    db_path: str,
+    run_id: str,
+    existing_tables: frozenset[tuple[str, str]],
+) -> dict[str, int]:
+    """Batch all Overview scalar KPI counts into ONE single SQL query."""
+    params: list[Any] = []
+
+    def _cnt_expr(schema: str, table: str, alias: str, where: str = "", bind: tuple[Any, ...] = ()) -> str:
+        if (schema, table) in existing_tables:
+            params.extend(bind)
+            clause = f" WHERE {where}" if where else ""
+            return f"(SELECT COUNT(*) FROM {schema}.{table}{clause}) AS {alias}"
+        return f"0 AS {alias}"
+
+    sql = "SELECT " + ", ".join(
+        [
+            _cnt_expr("marts", "dim_customers", "dim_customers_cnt"),
+            _cnt_expr("marts", "dim_products", "dim_products_cnt"),
+            _cnt_expr("marts", "fct_sales", "fct_sales_cnt"),
+            _cnt_expr("marts", "fct_sales_quarantine", "quarantine_rows_cnt"),
+            _cnt_expr(
+                "qa",
+                "reconciliation_results",
+                "bad_recon_cnt",
+                where="run_id = ? AND NOT passed",
+                bind=(run_id,),
+            ),
+            _cnt_expr(
+                "qa",
+                "pipeline_steps",
+                "failed_steps_cnt",
+                where="run_id = ? AND status = 'FAILED'",
+                bind=(run_id,),
+            ),
+        ]
+    )
+    df, err = _run_query(db_path, sql, tuple(params))
+    if err or df.empty:
+        return {
+            "records_accepted": 0,
+            "quarantine_rows": 0,
+            "bad_recon": 0,
+            "failed_steps": 0,
+        }
+    row = df.iloc[0]
+    return {
+        "records_accepted": int(
+            (row["dim_customers_cnt"] or 0)
+            + (row["dim_products_cnt"] or 0)
+            + (row["fct_sales_cnt"] or 0)
+        ),
+        "quarantine_rows": int(row["quarantine_rows_cnt"] or 0),
+        "bad_recon": int(row["bad_recon_cnt"] or 0),
+        "failed_steps": int(row["failed_steps_cnt"] or 0),
+    }
+
+
+@st.cache_data(ttl=CACHE_TTL_MEDIUM, show_spinner=False)
+def get_pipeline_steps(db_path: str, run_id: str) -> tuple[pd.DataFrame, str | None]:
+    return _run_query(
+        db_path,
+        """
+        SELECT step_order, step_name, status, duration_seconds, retries,
+               error_message, details, started_at, finished_at
+        FROM qa.pipeline_steps
+        WHERE run_id = ?
+        ORDER BY step_order
+        """,
+        (run_id,),
+    )
+
+
+@st.cache_data(ttl=CACHE_TTL_LONG, show_spinner=False)
+def get_dataset_stage_mart_counts(
+    db_path: str,
+    existing_tables: frozenset[tuple[str, str]],
+) -> dict[str, tuple[int, int, int]]:
+    """Batch duplicate, invalid, and clean mart counts across all datasets in ONE query."""
+    unions: list[str] = []
+    specs = [
+        ("customers", "stg_customers", "dim_customers"),
+        ("products", "stg_products", "dim_products"),
+        ("sales_transactions", "stg_sales", "fct_sales"),
+    ]
+    for ds_name, stg_tbl, mart_tbl in specs:
+        has_stg = ("staging", stg_tbl) in existing_tables
+        has_mart = ("marts", mart_tbl) in existing_tables
+        if has_stg:
+            stg_dups = f"COALESCE((SELECT SUM(CASE WHEN is_duplicate_pk THEN 1 ELSE 0 END) FROM staging.{stg_tbl}), 0)"
+            stg_inv = (
+                f"COALESCE((SELECT SUM(CASE WHEN NOT is_valid_row AND NOT is_duplicate_pk THEN 1 ELSE 0 END) "
+                f"FROM staging.{stg_tbl}), 0)"
+            )
+        else:
+            stg_dups, stg_inv = "0", "0"
+        mart_cnt = f"(SELECT COUNT(*) FROM marts.{mart_tbl})" if has_mart else "0"
+        unions.append(f"SELECT '{ds_name}' AS dataset, {stg_dups} AS dups, {stg_inv} AS invalids, {mart_cnt} AS clean_cnt")
+
+    df, err = _run_query(db_path, " UNION ALL ".join(unions))
+    if err or df.empty:
+        return {ds: (0, 0, 0) for ds, _, _ in specs}
+    return {
+        str(r["dataset"]): (int(r["dups"] or 0), int(r["invalids"] or 0), int(r["clean_cnt"] or 0))
+        for _, r in df.iterrows()
+    }
+
+
+@st.cache_data(ttl=CACHE_TTL_MEDIUM, show_spinner=False)
+def get_dq_scores(db_path: str, run_id: str) -> tuple[pd.DataFrame, str | None]:
+    return _run_query(
+        db_path,
+        """
+        SELECT dataset, total_rows, completeness_score, uniqueness_score,
+               validity_score, referential_integrity_score, overall_score
+        FROM qa.dq_scores
+        WHERE run_id = ?
+        ORDER BY dataset
+        """,
+        (run_id,),
+    )
+
+
+@st.cache_data(ttl=CACHE_TTL_MEDIUM, show_spinner=False)
+def get_reconciliation_results(db_path: str, run_id: str) -> tuple[pd.DataFrame, str | None]:
+    return _run_query(
+        db_path,
+        """
+        SELECT check_name, layer_pair, dataset, source_value, target_value,
+               difference, tolerance, passed, details
+        FROM qa.reconciliation_results
+        WHERE run_id = ?
+        ORDER BY check_name
+        """,
+        (run_id,),
+    )
+
+
+@st.cache_data(ttl=CACHE_TTL_MEDIUM, show_spinner=False)
+def get_sales_quarantine(db_path: str) -> tuple[pd.DataFrame, str | None]:
+    return _run_query(
+        db_path,
+        """
+        SELECT transaction_id, transaction_date, customer_id, product_id,
+               quantity, unit_price, net_amount, dq_failure_reasons, _source_file, _row_num
+        FROM marts.fct_sales_quarantine
+        """,
+    )
+
+
+@st.cache_data(ttl=CACHE_TTL_LONG, show_spinner=False)
+def get_sales_summary(db_path: str) -> tuple[pd.DataFrame, str | None]:
+    df, err = _run_query(db_path, "SELECT * FROM marts.mart_daily_sales_summary")
+    if not err and not df.empty:
+        df = df.copy()
+        df["transaction_date"] = pd.to_datetime(df["transaction_date"])
+    return df, err
+
+
+@st.cache_data(ttl=CACHE_TTL_MEDIUM, show_spinner=False)
+def get_top_products(
+    db_path: str,
+    regions: tuple[str, ...],
+    categories: tuple[str, ...],
+    channels: tuple[str, ...],
+    start_date: str,
+    end_date: str,
+) -> tuple[pd.DataFrame, str | None]:
+    return _run_query(
+        db_path,
+        """
+        SELECT
+            p.product_id,
+            p.product_name,
+            p.category,
+            COUNT(DISTINCT f.transaction_id) AS orders,
+            SUM(f.quantity) AS units_sold,
+            ROUND(SUM(f.net_amount), 2) AS net_revenue,
+            ROUND(SUM(f.gross_profit), 2) AS gross_profit
+        FROM marts.fct_sales f
+        INNER JOIN marts.dim_products p ON f.product_id = p.product_id
+        WHERE f.store_region IN (SELECT UNNEST(?::VARCHAR[]))
+          AND p.category IN (SELECT UNNEST(?::VARCHAR[]))
+          AND f.channel IN (SELECT UNNEST(?::VARCHAR[]))
+          AND f.transaction_date BETWEEN ? AND ?
+        GROUP BY p.product_id, p.product_name, p.category
+        ORDER BY net_revenue DESC
+        LIMIT 10
+        """,
+        (list(regions), list(categories), list(channels), start_date, end_date),
+    )
+
+
+@st.cache_data(ttl=CACHE_TTL_LONG, show_spinner=False)
+def get_error_detection_summary(db_path: str, run_id: str) -> tuple[pd.DataFrame, str | None]:
+    return _run_query(
+        db_path,
+        """
+        SELECT error_id, error_type, target_file, expected_layer,
+               detected, detection_mechanism, description
+        FROM qa.error_detection_summary
+        WHERE run_id = ?
+        ORDER BY error_id
+        """,
+        (run_id,),
+    )
+
+
+@st.cache_data(ttl=CACHE_TTL_SHORT, show_spinner=False)
+def get_alerts_payload(alerts_path: str) -> tuple[pd.DataFrame, str]:
+    """Read and parse alerts JSONL file safely with caching."""
+    path = Path(alerts_path)
+    if not path.exists():
+        return pd.DataFrame(), ""
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        entries = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+        if not entries:
+            return pd.DataFrame(), raw_text
+        return pd.DataFrame(entries).iloc[::-1], raw_text
+    except Exception:
+        return pd.DataFrame(), ""
+
+
+# ---------------------------------------------------------------------------
+# Pure formatting helpers (zero DB access)
+# ---------------------------------------------------------------------------
 
 
 def _to_csv_bytes(df: pd.DataFrame) -> bytes:
@@ -125,7 +447,7 @@ def _humanize_issues(issues_list: list[dict[str, Any]], business_mode: bool) -> 
     df = pd.DataFrame(issues_list)
     if not business_mode:
         return df
-    out = pd.DataFrame(
+    return pd.DataFrame(
         {
             "Priority": df["severity"].map({"ERROR": "Action needed", "WARNING": "Review"}).fillna(df["severity"]),
             "Issue": df["code"].apply(humanize_issue_code),
@@ -134,7 +456,6 @@ def _humanize_issues(issues_list: list[dict[str, Any]], business_mode: bool) -> 
             "Explanation": df.get("message", pd.Series([""] * len(df))),
         }
     )
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -178,19 +499,31 @@ if not DB_PATH.exists():
     )
     st.stop()
 
-con_check = _connect()
-if con_check is None:
+shared_con, _shared_lock = _get_connection_safe(DB_PATH_STR)
+if shared_con is None:
     st.title("Sales Data Health Center")
-    st.error("Unable to connect to the warehouse. Please contact the technical team.")
+    st.error(CONNECT_ERROR_MSG)
     st.stop()
-con_check.close()
 
-if not table_exists("qa", "pipeline_runs"):
+# ONE metadata query fetches all table-existence flags at once
+existing_tables = get_existing_tables(DB_PATH_STR)
+has_pipeline_runs = ("qa", "pipeline_runs") in existing_tables
+has_ingest_log = ("_meta", "file_ingestion_log") in existing_tables
+has_file_checks = ("qa", "file_checks") in existing_tables
+has_recon = ("qa", "reconciliation_results") in existing_tables
+has_dq = ("qa", "dq_scores") in existing_tables
+has_steps = ("qa", "pipeline_steps") in existing_tables
+has_sales_quarantine = ("marts", "fct_sales_quarantine") in existing_tables
+has_daily_mart = ("marts", "mart_daily_sales_summary") in existing_tables
+has_top_product_tables = ("marts", "fct_sales") in existing_tables and ("marts", "dim_products") in existing_tables
+has_error_audit = ("qa", "error_detection_summary") in existing_tables
+
+if not has_pipeline_runs:
     st.title("Sales Data Health Center")
     st.info("No data refresh runs have been recorded yet.")
     st.stop()
 
-runs_df, runs_err = safe_query("SELECT * FROM qa.pipeline_runs ORDER BY started_at DESC")
+runs_df, runs_err = get_pipeline_runs(DB_PATH_STR)
 if runs_err:
     st.error(runs_err)
     st.stop()
@@ -199,7 +532,7 @@ if runs_df.empty:
     st.info("No data refresh runs have been recorded yet.")
     st.stop()
 
-# More intuitive run labels in Business View
+# Intuitive run labels in Business View
 run_labels = {
     row["run_id"]: (
         f"{pd.to_datetime(row['started_at']).strftime('%b %d, %Y %H:%M UTC')} — "
@@ -232,15 +565,8 @@ else:
     st.sidebar.markdown(f"**Last Updated:** `{last_updated_str}`")
 
 if st.sidebar.button("Refresh View"):
-    st.cache_data.clear()
+    _refresh_all()
     st.rerun()
-
-# Shared table-existence flags
-has_ingest_log = table_exists("_meta", "file_ingestion_log")
-has_file_checks = table_exists("qa", "file_checks")
-has_recon = table_exists("qa", "reconciliation_results")
-has_dq = table_exists("qa", "dq_scores")
-has_steps = table_exists("qa", "pipeline_steps")
 
 
 # ===========================================================================
@@ -254,17 +580,10 @@ if page_num == "1":
         else "Executive & technical monitoring across ingestion, validation, modeling, and reconciliation."
     )
 
-    latest_files_df = pd.DataFrame()
-    if has_ingest_log:
-        latest_files_df, _ = safe_query(
-            """
-            SELECT filename, dataset, status, excel_rows_seen, blank_rows_skipped,
-                   footer_rows_skipped, raw_rows_loaded, error_count, warning_count,
-                   quarantine_reason, processed_at
-            FROM _meta.file_ingestion_log
-            QUALIFY ROW_NUMBER() OVER (PARTITION BY filename ORDER BY processed_at DESC) = 1
-            """
-        )
+    # Cached snapshot (shared with File Management) + single batched scalar KPI query
+    latest_files_df = get_latest_files_snapshot(DB_PATH_STR)[0] if has_ingest_log else pd.DataFrame()
+    kpi_counts = get_overview_counts(DB_PATH_STR, selected_run_id, existing_tables)
+    steps_df = get_pipeline_steps(DB_PATH_STR, selected_run_id)[0] if has_steps else pd.DataFrame()
 
     files_received = int(len(latest_files_df)) if not latest_files_df.empty else int(run_row["files_discovered"])
     files_processed = (
@@ -278,36 +597,9 @@ if page_num == "1":
         else int(run_row["files_quarantined"])
     )
 
-    records_accepted = 0
-    for tbl_schema, tbl_name in [("marts", "dim_customers"), ("marts", "dim_products"), ("marts", "fct_sales")]:
-        if table_exists(tbl_schema, tbl_name):
-            cnt_df, _ = safe_query(f"SELECT COUNT(*) AS c FROM {tbl_schema}.{tbl_name}")
-            if not cnt_df.empty:
-                records_accepted += int(cnt_df.iloc[0]["c"])
-
-    failed_step_count = 0
-    steps_df = pd.DataFrame()
-    if has_steps:
-        steps_df, _ = safe_query(
-            "SELECT step_order, step_name, status, duration_seconds, retries, error_message, details "
-            "FROM qa.pipeline_steps WHERE run_id = ? ORDER BY step_order",
-            (selected_run_id,),
-        )
-        if not steps_df.empty:
-            failed_step_count = int((steps_df["status"] == "FAILED").sum())
-
-    unresolved_issues = files_rejected
-    if has_recon:
-        bad_recon_df, _ = safe_query(
-            "SELECT COUNT(*) AS c FROM qa.reconciliation_results WHERE run_id = ? AND NOT passed",
-            (selected_run_id,),
-        )
-        if not bad_recon_df.empty:
-            unresolved_issues += int(bad_recon_df.iloc[0]["c"])
-    if table_exists("marts", "fct_sales_quarantine"):
-        q_cnt_df, _ = safe_query("SELECT COUNT(*) AS c FROM marts.fct_sales_quarantine")
-        if not q_cnt_df.empty:
-            unresolved_issues += int(q_cnt_df.iloc[0]["c"])
+    records_accepted = kpi_counts["records_accepted"]
+    failed_step_count = kpi_counts["failed_steps"]
+    unresolved_issues = files_rejected + kpi_counts["bad_recon"] + kpi_counts["quarantine_rows"]
 
     # Green / Yellow / Red Health Banner
     level, headline, guidance = compute_overall_health(
@@ -334,10 +626,26 @@ if page_num == "1":
     k1, k2, k3, k4, k5, k6 = st.columns(6)
     k1.metric("Files Received", files_received, help="Total distinct Excel files tracked from the source folder.")
     k2.metric("Files Processed", files_processed, help="Files that passed structural checks and are ready for reporting.")
-    k3.metric("Files Needing Review" if is_business else "Files Rejected", files_rejected, help="Files held back because of missing columns, renamed tabs, or too many blanks.")
-    k4.metric("Records Accepted", f"{records_accepted:,}", help="Clean customer, product, and sales records available in reports.")
-    k5.metric("Data Trust Index" if is_business else "Data Quality Index", f"{float(run_row['overall_dq_score']):.1f}%", help="Unweighted mean of completeness, uniqueness, validity, and referential integrity.")
-    k6.metric("Numbers Match?", "Yes" if bool(run_row["reconciliation_passed"]) else "No", help="Confirms every row and dollar from source files is accounted for.")
+    k3.metric(
+        "Files Needing Review" if is_business else "Files Rejected",
+        files_rejected,
+        help="Files held back because of missing columns, renamed tabs, or too many blanks.",
+    )
+    k4.metric(
+        "Records Accepted",
+        f"{records_accepted:,}",
+        help="Clean customer, product, and sales records available in reports.",
+    )
+    k5.metric(
+        "Data Trust Index" if is_business else "Data Quality Index",
+        f"{float(run_row['overall_dq_score']):.1f}%",
+        help="Unweighted mean of completeness, uniqueness, validity, and referential integrity.",
+    )
+    k6.metric(
+        "Numbers Match?",
+        "Yes" if bool(run_row["reconciliation_passed"]) else "No",
+        help="Confirms every row and dollar from source files is accounted for.",
+    )
     st.caption(f"**Last Successful Refresh:** {last_success_ts} · **Unresolved Items:** {unresolved_issues:,}")
 
     # Plain-English "What changed since last time?"
@@ -387,15 +695,15 @@ if page_num == "1":
         )
     else:
         flow_cols = st.columns(len(step_names))
+        steps_by_name = {str(r["step_name"]): r for _, r in steps_df.iterrows()}
         for idx, sname in enumerate(step_names):
-            match = steps_df[steps_df["step_name"] == sname]
+            srow = steps_by_name.get(sname)
             label = business_step_names[sname] if is_business else sname
             with flow_cols[idx]:
                 st.markdown(f"**{idx + 1}. {label}**")
-                if match.empty:
+                if srow is None:
                     st.caption("⚪ Not recorded")
                 else:
-                    srow = match.iloc[0]
                     st.markdown(_status_badge(srow["status"]))
                     if not is_business:
                         st.caption(f"Duration: `{float(srow['duration_seconds']):.2f}s`")
@@ -409,7 +717,7 @@ if page_num == "1":
 
     st.markdown("---")
 
-    # Trust Score Trend across recent runs
+    # Trust Score Trend across recent runs + Run Comparison
     col_trend, col_comp = st.columns([3, 2])
     with col_trend:
         st.subheader("Data Trust Trend")
@@ -481,23 +789,28 @@ elif page_num == "2":
         st.info("No file records are available yet.")
         st.stop()
 
-    files_df, err = safe_query(
-        """
-        SELECT filename, dataset, source_uri, item_id, etag, size_bytes, status,
-               header_row_index, excel_rows_seen, blank_rows_skipped,
-               footer_rows_skipped, raw_rows_loaded, merged_ranges_unmerged,
-               error_count, warning_count, quarantine_reason, quarantined_path, processed_at
-        FROM _meta.file_ingestion_log
-        QUALIFY ROW_NUMBER() OVER (PARTITION BY filename ORDER BY processed_at DESC) = 1
-        ORDER BY filename
-        """
-    )
+    files_df, err = get_latest_files_snapshot(DB_PATH_STR)
     if err:
         st.error(err)
         st.stop()
     if files_df.empty:
         st.info("No files have been processed yet.")
         st.stop()
+
+    all_checks_df = get_latest_file_checks(DB_PATH_STR)[0] if has_file_checks else pd.DataFrame()
+    ingest_hist_df = get_ingest_history_snapshot(DB_PATH_STR)[0]
+
+    # Build O(1) lookup dicts once so dropdown changes trigger zero extra SQL queries
+    checks_by_file = (
+        {str(r["filename"]): r for _, r in all_checks_df.iterrows()}
+        if not all_checks_df.empty
+        else {}
+    )
+    history_by_file = (
+        {str(r["filename"]): r for _, r in ingest_hist_df.iterrows()}
+        if not ingest_hist_df.empty
+        else {}
+    )
 
     if is_business:
         summary_table = pd.DataFrame(
@@ -524,17 +837,6 @@ elif page_num == "2":
     st.dataframe(summary_table, use_container_width=True, hide_index=True)
 
     rejected_df = files_df[files_df["status"].isin(["QUARANTINED", "SKIPPED_KNOWN_QUARANTINED"])]
-    all_checks_df = pd.DataFrame()
-    if has_file_checks:
-        all_checks_df, _ = safe_query(
-            """
-            SELECT filename, dataset, passed, row_count, overall_null_rate,
-                   duplicate_pk_rows, error_count, warning_count, quarantine_reason, issues_json, checked_at
-            FROM qa.file_checks
-            QUALIFY ROW_NUMBER() OVER (PARTITION BY filename ORDER BY checked_at DESC) = 1
-            """
-        )
-
     d1, d2 = st.columns(2)
     with d1:
         st.download_button(
@@ -558,26 +860,12 @@ elif page_num == "2":
     selected_file = st.selectbox("Select a file to inspect", options=files_df["filename"].tolist())
     frow = files_df[files_df["filename"] == selected_file].iloc[0]
 
-    check_row = None
-    if not all_checks_df.empty:
-        cmatch = all_checks_df[all_checks_df["filename"] == selected_file]
-        if not cmatch.empty:
-            check_row = cmatch.iloc[0]
-
-    last_loaded_row = None
-    if frow["status"] in {"SKIPPED_UNCHANGED", "SKIPPED_KNOWN_QUARANTINED"}:
-        hist_df, _ = safe_query(
-            """
-            SELECT excel_rows_seen, blank_rows_skipped, footer_rows_skipped,
-                   raw_rows_loaded, error_count, warning_count, quarantine_reason, processed_at
-            FROM _meta.file_ingestion_log
-            WHERE filename = ? AND status IN ('LOADED', 'QUARANTINED')
-            ORDER BY processed_at DESC LIMIT 1
-            """,
-            (selected_file,),
-        )
-        if not hist_df.empty:
-            last_loaded_row = hist_df.iloc[0]
+    check_row = checks_by_file.get(selected_file)
+    last_loaded_row = (
+        history_by_file.get(selected_file)
+        if frow["status"] in {"SKIPPED_UNCHANGED", "SKIPPED_KNOWN_QUARANTINED"}
+        else None
+    )
 
     rows_received = int(
         (last_loaded_row["excel_rows_seen"] if last_loaded_row is not None else frow["excel_rows_seen"]) or 0
@@ -623,7 +911,6 @@ elif page_num == "2":
         else:
             st.success("All checks passed for this file.")
 
-    # Technical file metadata tucked inside an expander for Business View
     def _render_tech_meta() -> None:
         st.write(
             {
@@ -650,21 +937,10 @@ elif page_num == "2":
     st.caption(
         "Clearly separates whole-file **ingestion rejections** from row-level **transformation quarantines**."
     )
-    ingest_hist_df, _ = safe_query(
-        """
-        SELECT filename, dataset, status, excel_rows_seen, blank_rows_skipped,
-               footer_rows_skipped, raw_rows_loaded
-        FROM _meta.file_ingestion_log
-        WHERE status IN ('LOADED', 'QUARANTINED')
-        QUALIFY ROW_NUMBER() OVER (PARTITION BY filename ORDER BY processed_at DESC) = 1
-        """
-    )
+
+    stage_mart_counts = get_dataset_stage_mart_counts(DB_PATH_STR, existing_tables)
     ba_rows: list[dict[str, Any]] = []
-    for ds_name, stg_tbl, mart_tbl in [
-        ("customers", "stg_customers", "dim_customers"),
-        ("products", "stg_products", "dim_products"),
-        ("sales_transactions", "stg_sales", "fct_sales"),
-    ]:
+    for ds_name in ("customers", "products", "sales_transactions"):
         ds_files = ingest_hist_df[ingest_hist_df["dataset"] == ds_name] if not ingest_hist_df.empty else pd.DataFrame()
         received = int(ds_files["excel_rows_seen"].fillna(0).sum()) if not ds_files.empty else 0
         blanks = int(ds_files["blank_rows_skipped"].fillna(0).sum()) if not ds_files.empty else 0
@@ -672,7 +948,11 @@ elif page_num == "2":
         q_files = ds_files[ds_files["status"] == "QUARANTINED"] if not ds_files.empty else pd.DataFrame()
         ingest_rejected = (
             int(
-                (q_files["excel_rows_seen"].fillna(0) - q_files["blank_rows_skipped"].fillna(0) - q_files["footer_rows_skipped"].fillna(0))
+                (
+                    q_files["excel_rows_seen"].fillna(0)
+                    - q_files["blank_rows_skipped"].fillna(0)
+                    - q_files["footer_rows_skipped"].fillna(0)
+                )
                 .clip(lower=0)
                 .sum()
             )
@@ -680,26 +960,7 @@ elif page_num == "2":
             else 0
         )
         raw_loaded = int(ds_files["raw_rows_loaded"].fillna(0).sum()) if not ds_files.empty else 0
-
-        dbt_dup = 0
-        dbt_invalid = 0
-        mart_clean = 0
-        if table_exists("staging", stg_tbl):
-            d_df, _ = safe_query(
-                f"""
-                SELECT
-                    SUM(CASE WHEN is_duplicate_pk THEN 1 ELSE 0 END) AS dups,
-                    SUM(CASE WHEN NOT is_valid_row AND NOT is_duplicate_pk THEN 1 ELSE 0 END) AS invalids
-                FROM staging.{stg_tbl}
-                """
-            )
-            if not d_df.empty:
-                dbt_dup = int(d_df.iloc[0]["dups"] or 0)
-                dbt_invalid = int(d_df.iloc[0]["invalids"] or 0)
-        if table_exists("marts", mart_tbl):
-            m_df, _ = safe_query(f"SELECT COUNT(*) AS c FROM marts.{mart_tbl}")
-            if not m_df.empty:
-                mart_clean = int(m_df.iloc[0]["c"] or 0)
+        dbt_dup, dbt_invalid, mart_clean = stage_mart_counts.get(ds_name, (0, 0, 0))
 
         ba_rows.append(
             {
@@ -732,16 +993,7 @@ elif page_num == "3":
         st.info("Data quality scorecards have not been generated yet.")
         st.stop()
 
-    dq_df, err = safe_query(
-        """
-        SELECT dataset, total_rows, completeness_score, uniqueness_score,
-               validity_score, referential_integrity_score, overall_score
-        FROM qa.dq_scores
-        WHERE run_id = ?
-        ORDER BY dataset
-        """,
-        (selected_run_id,),
-    )
+    dq_df, err = get_dq_scores(DB_PATH_STR, selected_run_id)
     if err:
         st.error(err)
         st.stop()
@@ -832,36 +1084,15 @@ elif page_num == "4":
         else "Proves source-to-warehouse row and revenue parity across all pipeline layers."
     )
 
-    # Surface business impact of quarantined sales rows
-    held_rows = 0
-    held_rev = 0.0
-    quar_df = pd.DataFrame()
-    if table_exists("marts", "fct_sales_quarantine"):
-        quar_df, _ = safe_query(
-            """
-            SELECT transaction_id, transaction_date, customer_id, product_id,
-                   quantity, unit_price, net_amount, dq_failure_reasons, _source_file, _row_num
-            FROM marts.fct_sales_quarantine
-            """
-        )
-        if not quar_df.empty:
-            held_rows = int(len(quar_df))
-            held_rev = float(quar_df["net_amount"].fillna(0).sum())
+    quar_df = get_sales_quarantine(DB_PATH_STR)[0] if has_sales_quarantine else pd.DataFrame()
+    held_rows = int(len(quar_df)) if not quar_df.empty else 0
+    held_rev = float(quar_df["net_amount"].fillna(0).sum()) if not quar_df.empty else 0.0
 
     if not has_recon:
         st.info("Reconciliation data is not available for this refresh.")
         st.stop()
 
-    recon_df, err = safe_query(
-        """
-        SELECT check_name, layer_pair, dataset, source_value, target_value,
-               difference, tolerance, passed, details
-        FROM qa.reconciliation_results
-        WHERE run_id = ?
-        ORDER BY check_name
-        """,
-        (selected_run_id,),
-    )
+    recon_df, err = get_reconciliation_results(DB_PATH_STR, selected_run_id)
     if err:
         st.error(err)
         st.stop()
@@ -869,6 +1100,7 @@ elif page_num == "4":
         st.info("Reconciliation data is not available for this refresh.")
         st.stop()
 
+    recon_df = recon_df.copy()
     recon_df["Status"] = [
         _classify_recon_status(bool(r["passed"]), float(r["difference"]), float(r["tolerance"]))
         for _, r in recon_df.iterrows()
@@ -885,8 +1117,16 @@ elif page_num == "4":
 
     b1, b2, b3 = st.columns(3)
     b1.metric("Checks Matched", f"{int(recon_df['passed'].sum())} / {len(recon_df)}")
-    b2.metric("Sales Rows Held Back", f"{held_rows:,}", help="Rows excluded from clean reporting due to missing/invalid data or duplicates.")
-    b3.metric("Revenue Held Back for Review", f"${held_rev:,.2f}", help="Total sales value retained safely in the review table rather than silently dropped.")
+    b2.metric(
+        "Sales Rows Held Back",
+        f"{held_rows:,}",
+        help="Rows excluded from clean reporting due to missing/invalid data or duplicates.",
+    )
+    b3.metric(
+        "Revenue Held Back for Review",
+        f"${held_rev:,.2f}",
+        help="Total sales value retained safely in the review table rather than silently dropped.",
+    )
 
     display_recon = recon_df.rename(
         columns={
@@ -922,12 +1162,11 @@ elif page_num == "4":
     st.subheader("Sales Rows Held Back for Review")
     if quar_df.empty:
         st.success("Zero held-back rows.")
-    else:
-        if is_business:
-            with st.expander(f"Inspect {len(quar_df)} held-back sales row(s) (${held_rev:,.2f})"):
-                st.dataframe(quar_df, use_container_width=True, hide_index=True)
-        else:
+    elif is_business:
+        with st.expander(f"Inspect {len(quar_df)} held-back sales row(s) (${held_rev:,.2f})"):
             st.dataframe(quar_df, use_container_width=True, hide_index=True)
+    else:
+        st.dataframe(quar_df, use_container_width=True, hide_index=True)
 
 
 # ===========================================================================
@@ -937,11 +1176,11 @@ elif page_num == "5":
     st.title("Business Insights")
     st.caption("Trusted sales performance calculated only from verified, clean records.")
 
-    if not table_exists("marts", "mart_daily_sales_summary"):
+    if not has_daily_mart:
         st.info("The business mart has not been generated yet.")
         st.stop()
 
-    summary_df, err = safe_query("SELECT * FROM marts.mart_daily_sales_summary")
+    summary_df, err = get_sales_summary(DB_PATH_STR)
     if err:
         st.error(err)
         st.stop()
@@ -949,9 +1188,6 @@ elif page_num == "5":
         st.info("The business mart is currently empty.")
         st.stop()
 
-    summary_df["transaction_date"] = pd.to_datetime(summary_df["transaction_date"])
-
-    # Interactive filters
     with st.expander("Filter insights", expanded=True):
         f1, f2, f3, f4 = st.columns(4)
         min_d = summary_df["transaction_date"].min().date()
@@ -984,16 +1220,11 @@ elif page_num == "5":
         st.warning("No sales records match the selected filters. Try widening the date range or selections.")
         st.stop()
 
-    total_rev = float(filtered["total_net_revenue"].sum())
-    total_profit = float(filtered["total_gross_profit"].sum())
-    total_orders = int(filtered["transaction_count"].sum())
-    total_units = int(filtered["total_units_sold"].sum())
-
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Net Revenue", f"${total_rev:,.2f}")
-    m2.metric("Gross Profit", f"${total_profit:,.2f}")
-    m3.metric("Total Orders", f"{total_orders:,}")
-    m4.metric("Units Sold", f"{total_units:,}")
+    m1.metric("Net Revenue", f"${float(filtered['total_net_revenue'].sum()):,.2f}")
+    m2.metric("Gross Profit", f"${float(filtered['total_gross_profit'].sum()):,.2f}")
+    m3.metric("Total Orders", f"{int(filtered['transaction_count'].sum()):,}")
+    m4.metric("Units Sold", f"{int(filtered['total_units_sold'].sum()):,}")
 
     c1, c2 = st.columns(2)
     with c1:
@@ -1041,28 +1272,14 @@ elif page_num == "5":
         st.plotly_chart(fig_ts, use_container_width=True)
 
     st.subheader("Top-Performing Products")
-    if table_exists("marts", "fct_sales") and table_exists("marts", "dim_products"):
-        top_df, _ = safe_query(
-            """
-            SELECT
-                p.product_id,
-                p.product_name,
-                p.category,
-                COUNT(DISTINCT f.transaction_id) AS orders,
-                SUM(f.quantity) AS units_sold,
-                ROUND(SUM(f.net_amount), 2) AS net_revenue,
-                ROUND(SUM(f.gross_profit), 2) AS gross_profit
-            FROM marts.fct_sales f
-            INNER JOIN marts.dim_products p ON f.product_id = p.product_id
-            WHERE f.store_region IN (SELECT UNNEST(?::VARCHAR[]))
-              AND p.category IN (SELECT UNNEST(?::VARCHAR[]))
-              AND f.channel IN (SELECT UNNEST(?::VARCHAR[]))
-              AND f.transaction_date BETWEEN ? AND ?
-            GROUP BY p.product_id, p.product_name, p.category
-            ORDER BY net_revenue DESC
-            LIMIT 10
-            """,
-            (sel_regions, sel_cats, sel_chans, str(start_d), str(end_d)),
+    if has_top_product_tables:
+        top_df, _ = get_top_products(
+            DB_PATH_STR,
+            tuple(sel_regions),
+            tuple(sel_cats),
+            tuple(sel_chans),
+            str(start_d),
+            str(end_d),
         )
         if not top_df.empty:
             st.dataframe(top_df, use_container_width=True, hide_index=True)
@@ -1103,12 +1320,7 @@ elif page_num == "6":
 
         st.subheader("Step Execution Details")
         if has_steps:
-            steps_df, _ = safe_query(
-                "SELECT step_order, step_name, status, duration_seconds, retries, "
-                "error_message, details, started_at, finished_at "
-                "FROM qa.pipeline_steps WHERE run_id = ? ORDER BY step_order",
-                (selected_run_id,),
-            )
+            steps_df, _ = get_pipeline_steps(DB_PATH_STR, selected_run_id)
             if not steps_df.empty:
                 st.dataframe(steps_df, use_container_width=True, hide_index=True)
                 failed_steps = steps_df[steps_df["status"] == "FAILED"]
@@ -1122,10 +1334,8 @@ elif page_num == "6":
     with tab_objs[1]:
         st.subheader("Recent Alerts & Notifications")
         if ALERTS_FILE.exists():
-            raw_text = ALERTS_FILE.read_text(encoding="utf-8")
-            entries = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
-            if entries:
-                alerts_df = pd.DataFrame(entries).iloc[::-1]
+            alerts_df, raw_text = get_alerts_payload(str(ALERTS_FILE))
+            if not alerts_df.empty:
                 st.dataframe(alerts_df, use_container_width=True, hide_index=True)
                 st.download_button(
                     "Download Alerts & Error Logs (JSONL)",
@@ -1146,17 +1356,8 @@ elif page_num == "6":
             t2.metric("dbt Tests Failed", int(run_row["dbt_tests_failed"]))
 
             st.subheader("Error Injection Audit (Synthetic QA Benchmark)")
-            if table_exists("qa", "error_detection_summary"):
-                err_df, _ = safe_query(
-                    """
-                    SELECT error_id, error_type, target_file, expected_layer,
-                           detected, detection_mechanism, description
-                    FROM qa.error_detection_summary
-                    WHERE run_id = ?
-                    ORDER BY error_id
-                    """,
-                    (selected_run_id,),
-                )
+            if has_error_audit:
+                err_df, _ = get_error_detection_summary(DB_PATH_STR, selected_run_id)
                 if not err_df.empty:
                     caught = int(err_df["detected"].sum())
                     total = len(err_df)
