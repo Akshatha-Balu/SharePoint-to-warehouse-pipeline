@@ -11,6 +11,7 @@ import logging
 import subprocess
 import sys
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -26,9 +27,9 @@ from src.config import (
     load_settings,
     match_contract,
 )
-from src.ingestion.base import BaseSourceConnector
+from src.ingestion.base import BaseSourceConnector, SourceFileMeta
 from src.ingestion.excel_parser import parse_messy_excel
-from src.ingestion.local_client import LocalFolderConnector
+from src.ingestion.local_client import LocalFolderConnector, compute_sha256
 from src.qa.reconciler import _parse_dbt_results, run_qa_and_reconciliation
 from src.validation.validator import quarantine_file, validate_parsed_file
 from src.warehouse.duckdb_client import DuckDBWarehouse
@@ -76,6 +77,27 @@ def run_dbt_command(
     return subprocess.run(full_cmd, capture_output=True, text=True, env=env, check=False)
 
 
+def _metadata_matches(meta: SourceFileMeta, stored: dict[str, Any] | None) -> bool:
+    """Compare remote/local file metadata before downloading to skip unchanged files cheaply."""
+    if not stored:
+        return False
+    # Primary check: eTag (and cTag when available) match
+    if meta.etag and stored.get("etag"):
+        if meta.etag != stored["etag"]:
+            return False
+        if meta.ctag and stored.get("ctag") and meta.ctag != stored["ctag"]:
+            return False
+        return True
+    # Fallback check when eTag is absent: compare modified_at timestamp and file size
+    stored_mod = stored.get("modified_at")
+    stored_size = stored.get("size_bytes")
+    if stored_mod is None or stored_size is None:
+        return False
+    meta_mod_naive = meta.modified_at.replace(tzinfo=None)
+    stored_mod_naive = stored_mod.replace(tzinfo=None) if isinstance(stored_mod, datetime) else stored_mod
+    return meta_mod_naive == stored_mod_naive and int(meta.size_bytes) == int(stored_size)
+
+
 def ingest_validate_load(
     settings: PipelineSettings,
     warehouse: DuckDBWarehouse,
@@ -84,7 +106,7 @@ def ingest_validate_load(
     run_id: str,
     force_reload: bool = False,
 ) -> dict[str, int]:
-    """Discover, detect changes via SHA-256, validate contracts, quarantine bad files, load raw."""
+    """Discover metadata, skip unchanged before download, fetch & SHA-256 confirm, validate, load."""
     connector = build_connector(settings)
     files = connector.list_files()
 
@@ -94,8 +116,12 @@ def ingest_validate_load(
 
     stats = {
         "files_discovered": len(files),
+        "files_downloaded": 0,
+        "files_confirmed_changed": 0,
         "files_loaded": 0,
         "files_skipped_unchanged": 0,
+        "files_skipped_metadata": 0,
+        "files_skipped_hash": 0,
         "files_quarantined": 0,
         "files_unmatched": 0,
         "total_raw_rows_loaded": 0,
@@ -120,6 +146,9 @@ def ingest_validate_load(
                     "filename": meta.filename,
                     "dataset": "unmatched",
                     "source_uri": meta.source_uri,
+                    "item_id": meta.item_id,
+                    "etag": meta.etag,
+                    "ctag": meta.ctag,
                     "file_hash": meta.content_hash,
                     "size_bytes": meta.size_bytes,
                     "modified_at": meta.modified_at,
@@ -129,33 +158,78 @@ def ingest_validate_load(
             )
             continue
 
-        # Change detection using SHA-256 content hash
-        if not force_reload:
-            last_loaded = warehouse.get_last_loaded_hash(meta.filename)
-            last_quarantined = warehouse.get_last_quarantined_hash(meta.filename)
-            if last_loaded == meta.content_hash:
-                stats["files_skipped_unchanged"] += 1
-                logger.info("SKIPPED_UNCHANGED: %s (hash=%s...)", meta.filename, meta.content_hash[:10])
-                warehouse.log_file_ingestion(
-                    {
-                        "filename": meta.filename,
-                        "dataset": contract.dataset,
-                        "source_uri": meta.source_uri,
-                        "file_hash": meta.content_hash,
-                        "size_bytes": meta.size_bytes,
-                        "modified_at": meta.modified_at,
-                        "status": "SKIPPED_UNCHANGED",
-                        "run_id": run_id,
-                    }
-                )
-                continue
-            if last_quarantined == meta.content_hash:
-                stats["files_skipped_unchanged"] += 1
-                stats["files_quarantined"] += 0
-                logger.info("SKIPPED_KNOWN_QUARANTINED: %s (hash=%s...)", meta.filename, meta.content_hash[:10])
-                continue
+        # Stage 1: Metadata-first change detection (skip BEFORE downloading!)
+        stored_meta = warehouse.get_last_file_metadata(meta.filename)
+        if not force_reload and _metadata_matches(meta, stored_meta):
+            stats["files_skipped_unchanged"] += 1
+            stats["files_skipped_metadata"] += 1
+            status_label = (
+                "SKIPPED_KNOWN_QUARANTINED"
+                if stored_meta and stored_meta.get("status") == "QUARANTINED"
+                else "SKIPPED_UNCHANGED"
+            )
+            logger.info(
+                "%s (metadata match, skipped download): %s (item_id=%s, etag=%s)",
+                status_label,
+                meta.filename,
+                meta.item_id,
+                meta.etag,
+            )
+            warehouse.log_file_ingestion(
+                {
+                    "filename": meta.filename,
+                    "dataset": contract.dataset,
+                    "source_uri": meta.source_uri,
+                    "item_id": meta.item_id,
+                    "etag": meta.etag,
+                    "ctag": meta.ctag,
+                    "file_hash": stored_meta.get("file_hash") if stored_meta else None,
+                    "size_bytes": meta.size_bytes,
+                    "modified_at": meta.modified_at,
+                    "status": status_label,
+                    "run_id": run_id,
+                }
+            )
+            continue
 
+        # Stage 2: Download only new or potentially changed files, then verify SHA-256
         local_path = connector.fetch_file(meta, incoming_dir)
+        stats["files_downloaded"] += 1
+        actual_hash = compute_sha256(local_path)
+        meta = replace(meta, content_hash=actual_hash, local_path=local_path)
+
+        if not force_reload and stored_meta and stored_meta.get("file_hash") == actual_hash:
+            stats["files_skipped_unchanged"] += 1
+            stats["files_skipped_hash"] += 1
+            status_label = (
+                "SKIPPED_KNOWN_QUARANTINED"
+                if stored_meta.get("status") == "QUARANTINED"
+                else "SKIPPED_UNCHANGED"
+            )
+            logger.info(
+                "%s (SHA-256 unchanged after metadata drift): %s (hash=%s...)",
+                status_label,
+                meta.filename,
+                actual_hash[:10],
+            )
+            warehouse.log_file_ingestion(
+                {
+                    "filename": meta.filename,
+                    "dataset": contract.dataset,
+                    "source_uri": meta.source_uri,
+                    "item_id": meta.item_id,
+                    "etag": meta.etag,
+                    "ctag": meta.ctag,
+                    "file_hash": actual_hash,
+                    "size_bytes": meta.size_bytes,
+                    "modified_at": meta.modified_at,
+                    "status": status_label,
+                    "run_id": run_id,
+                }
+            )
+            continue
+
+        stats["files_confirmed_changed"] += 1
         parse_result = parse_messy_excel(local_path, contract)
         report = validate_parsed_file(meta.filename, parse_result, contract)
 
@@ -176,6 +250,9 @@ def ingest_validate_load(
                     "filename": meta.filename,
                     "dataset": contract.dataset,
                     "source_uri": meta.source_uri,
+                    "item_id": meta.item_id,
+                    "etag": meta.etag,
+                    "ctag": meta.ctag,
                     "file_hash": meta.content_hash,
                     "size_bytes": meta.size_bytes,
                     "modified_at": meta.modified_at,
@@ -219,6 +296,9 @@ def ingest_validate_load(
                 "filename": meta.filename,
                 "dataset": contract.dataset,
                 "source_uri": meta.source_uri,
+                "item_id": meta.item_id,
+                "etag": meta.etag,
+                "ctag": meta.ctag,
                 "file_hash": meta.content_hash,
                 "size_bytes": meta.size_bytes,
                 "modified_at": meta.modified_at,
@@ -245,6 +325,17 @@ def ingest_validate_load(
             report.warning_count,
         )
 
+    logger.info(
+        "Change detection summary: discovered=%d, skipped_metadata=%d, downloaded=%d, "
+        "skipped_hash=%d, confirmed_changed=%d, loaded=%d, quarantined=%d",
+        stats["files_discovered"],
+        stats["files_skipped_metadata"],
+        stats["files_downloaded"],
+        stats["files_skipped_hash"],
+        stats["files_confirmed_changed"],
+        stats["files_loaded"],
+        stats["files_quarantined"],
+    )
     return stats
 
 

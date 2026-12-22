@@ -16,7 +16,6 @@ import msal
 import requests
 
 from src.ingestion.base import BaseSourceConnector, SourceFileMeta
-from src.ingestion.local_client import compute_sha256
 
 logger = logging.getLogger(__name__)
 
@@ -116,8 +115,7 @@ class SharePointGraphConnector(BaseSourceConnector):
         return f"{GRAPH_BASE_URL}/drives/{self.drive_id}/root/children"
 
     def list_files(self) -> list[SourceFileMeta]:
-        """List `.xlsx` files in the target SharePoint folder with pagination & eTags."""
-        self.staging_download_dir.mkdir(parents=True, exist_ok=True)
+        """List `.xlsx` file metadata from SharePoint WITHOUT downloading content first."""
         url: str | None = self._folder_children_url()
         metas: list[SourceFileMeta] = []
 
@@ -127,6 +125,7 @@ class SharePointGraphConnector(BaseSourceConnector):
                 name = item.get("name", "")
                 if "file" not in item or not name.lower().endswith(".xlsx") or name.startswith("~$"):
                     continue
+                item_id = item.get("id")
                 modified_str = item.get("lastModifiedDateTime", "")
                 modified_at = (
                     datetime.fromisoformat(modified_str.replace("Z", "+00:00"))
@@ -135,18 +134,24 @@ class SharePointGraphConnector(BaseSourceConnector):
                 )
                 download_url = item.get("@microsoft.graph.downloadUrl")
                 if not download_url:
+                    logger.warning(
+                        "Skipping file without download URL (filename=%s, item_id=%s)",
+                        name,
+                        item_id,
+                    )
                     continue
-                temp_path = self.staging_download_dir / name
-                self._download(download_url, temp_path)
                 metas.append(
                     SourceFileMeta(
                         filename=name,
-                        source_uri=item.get("webUrl", f"sharepoint://{self.drive_id}/{item['id']}"),
-                        size_bytes=int(item.get("size", temp_path.stat().st_size)),
+                        source_uri=item.get("webUrl", f"sharepoint://{self.drive_id}/{item_id}"),
+                        size_bytes=int(item.get("size", 0)),
                         modified_at=modified_at,
-                        content_hash=compute_sha256(temp_path),
-                        local_path=temp_path,
+                        content_hash=None,  # Computed only after downloading changed files
+                        local_path=None,
+                        item_id=item_id,
                         etag=item.get("eTag"),
+                        ctag=item.get("cTag"),
+                        download_url=download_url,
                     )
                 )
             url = data.get("@odata.nextLink")
@@ -165,4 +170,10 @@ class SharePointGraphConnector(BaseSourceConnector):
     def fetch_file(self, meta: SourceFileMeta, destination_dir: Path) -> Path:
         if meta.local_path and meta.local_path.exists():
             return meta.local_path
-        raise FileNotFoundError(f"Expected downloaded SharePoint file at {meta.local_path}")
+        if not meta.download_url:
+            raise ValueError(
+                f"No download URL available for SharePoint file '{meta.filename}' (item_id={meta.item_id})"
+            )
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        dest = destination_dir / meta.filename
+        return self._download(meta.download_url, dest)

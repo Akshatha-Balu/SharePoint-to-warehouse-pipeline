@@ -16,9 +16,12 @@ class SourceFileMeta:
     source_uri: str
     size_bytes: int
     modified_at: datetime
-    content_hash: str
+    content_hash: str | None = None
     local_path: Path | None = None
+    item_id: str | None = None
     etag: str | None = None
+    ctag: str | None = None
+    download_url: str | None = None
 
 
 class BaseSourceConnector(ABC):

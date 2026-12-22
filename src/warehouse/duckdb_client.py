@@ -36,6 +36,9 @@ class DuckDBWarehouse:
                     filename VARCHAR,
                     dataset VARCHAR,
                     source_uri VARCHAR,
+                    item_id VARCHAR,
+                    etag VARCHAR,
+                    ctag VARCHAR,
                     file_hash VARCHAR,
                     size_bytes BIGINT,
                     modified_at TIMESTAMP,
@@ -56,6 +59,11 @@ class DuckDBWarehouse:
                 )
                 """
             )
+            # Safe migration for existing DuckDB databases created before metadata columns existed
+            for col_name in ("item_id", "etag", "ctag"):
+                con.execute(
+                    f"ALTER TABLE _meta.file_ingestion_log ADD COLUMN IF NOT EXISTS {col_name} VARCHAR"
+                )
 
             con.execute(
                 """
@@ -151,34 +159,42 @@ class DuckDBWarehouse:
                 """
             )
 
+    def get_last_file_metadata(self, filename: str, statuses: tuple[str, ...] = ("LOADED", "QUARANTINED")) -> dict[str, Any] | None:
+        """Return latest stored metadata (item_id, etag, ctag, modified_at, size_bytes, file_hash, status)."""
+        placeholders = ", ".join("?" for _ in statuses)
+        with self.connect() as con:
+            row = con.execute(
+                f"""
+                SELECT item_id, etag, ctag, modified_at, size_bytes, file_hash, status, dataset, source_uri
+                FROM _meta.file_ingestion_log
+                WHERE filename = ? AND status IN ({placeholders})
+                ORDER BY processed_at DESC
+                LIMIT 1
+                """,
+                [filename, *statuses],
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "item_id": row[0],
+            "etag": row[1],
+            "ctag": row[2],
+            "modified_at": row[3],
+            "size_bytes": row[4],
+            "file_hash": row[5],
+            "status": row[6],
+            "dataset": row[7],
+            "source_uri": row[8],
+        }
+
     def get_last_loaded_hash(self, filename: str) -> str | None:
         """Return the latest successfully loaded SHA-256 hash for change detection."""
-        with self.connect() as con:
-            row = con.execute(
-                """
-                SELECT file_hash
-                FROM _meta.file_ingestion_log
-                WHERE filename = ? AND status = 'LOADED'
-                ORDER BY processed_at DESC
-                LIMIT 1
-                """,
-                [filename],
-            ).fetchone()
-        return row[0] if row else None
+        meta = self.get_last_file_metadata(filename, statuses=("LOADED",))
+        return meta["file_hash"] if meta else None
 
     def get_last_quarantined_hash(self, filename: str) -> str | None:
-        with self.connect() as con:
-            row = con.execute(
-                """
-                SELECT file_hash
-                FROM _meta.file_ingestion_log
-                WHERE filename = ? AND status = 'QUARANTINED'
-                ORDER BY processed_at DESC
-                LIMIT 1
-                """,
-                [filename],
-            ).fetchone()
-        return row[0] if row else None
+        meta = self.get_last_file_metadata(filename, statuses=("QUARANTINED",))
+        return meta["file_hash"] if meta else None
 
     def load_raw_dataframe(
         self,
@@ -257,17 +273,26 @@ class DuckDBWarehouse:
         with self.connect() as con:
             con.execute(
                 """
-                INSERT OR REPLACE INTO _meta.file_ingestion_log VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                INSERT OR REPLACE INTO _meta.file_ingestion_log (
+                    filename, dataset, source_uri, item_id, etag, ctag, file_hash,
+                    size_bytes, modified_at, status, run_id, header_row_index,
+                    excel_rows_seen, blank_rows_skipped, footer_rows_skipped,
+                    raw_rows_loaded, merged_ranges_unmerged, error_count,
+                    warning_count, quarantine_reason, quarantined_path, processed_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 [
                     record["filename"],
                     record["dataset"],
                     record["source_uri"],
-                    record["file_hash"],
-                    record["size_bytes"],
-                    record["modified_at"],
+                    record.get("item_id"),
+                    record.get("etag"),
+                    record.get("ctag"),
+                    record.get("file_hash"),
+                    record.get("size_bytes"),
+                    record.get("modified_at"),
                     record["status"],
                     record["run_id"],
                     record.get("header_row_index"),

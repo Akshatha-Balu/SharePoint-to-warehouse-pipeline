@@ -35,14 +35,18 @@ class LocalFolderConnector(BaseSourceConnector):
             if path.name.startswith("~$"):
                 continue
             stat = path.stat()
+            modified_at = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
+            synthetic_etag = f"local:{stat.st_size}:{stat.st_mtime_ns}"
             discovered.append(
                 SourceFileMeta(
                     filename=path.name,
                     source_uri=str(path.resolve()),
                     size_bytes=stat.st_size,
-                    modified_at=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc),
-                    content_hash=compute_sha256(path),
+                    modified_at=modified_at,
+                    content_hash=None,  # Computed lazily only after metadata check triggers fetch
                     local_path=path.resolve(),
+                    item_id=path.name,
+                    etag=synthetic_etag,
                 )
             )
         return discovered
